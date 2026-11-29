@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.49.0
+
+### Additions
+- **Cooldown button** on the Alchemy, Tailoring and Leatherworking tabs, where the Cooking tab has its Rank button: Transmute: Arcanite, Mooncloth and the Salt Shaker.
+  - Shows the time left: gold when ready, green at 12 hours or less, orange up to 2 days, red above.
+  - Click it to use the Salt Shaker, or to craft the Transmute or Mooncloth once. If the profession window is closed it opens it and tells you to click again. When it cannot craft, chat says why.
+  - The tooltip lists the materials or requirements you are missing.
+  - Chat tells you once when 30 minutes or less remain, and again when it is ready.
+- **Vendors for many more materials:** Salt, Empty, Leaded, Crystal and Imbued Vials, Weak and Strong Flux, Coal, Silken and other threads, dyes, bleach and the other trade goods vendors sell. Hover for the nearest vendor, Ctrl-click to pin it. Every seller is listed (378 vendors in all).
+- **Cooking Effect dropdown:** Attack Power (below Agility), Armor, Critical Strike and Movement speed.
+
+### Changes
+- **Vendor "+" button:** a plain click buys for every recipe on the tab. Ctrl-click buys for the selected recipe only, Shift-click for the auction house plan.
+- **Map pin:** Ctrl-click on the same map no longer zooms in a little more each time. It zooms once, then only moves to the pin.
+- **Fixed:** after you buy the first material of a recipe (Murloc Eyes) and the auction house refreshes, the quantity for the others (Tender Crab Meat) is no longer cut down to what the new prices allow for the eyes you bought.
+
+### Removed
+- **Herbs, ore, leather and fish** are no longer listed as vendor materials (Peacebloom, Mageroyal, Medium to Rugged Leather and the like). Gatherers collect them, and vendors only stock a few.
+
 ## 0.48.1
 - **The Auction House row in the luck window shows what you really sold for.** For a recipe ticked "sold at the AH", Gained is the money your AH sales brought in (after the 5% cut and the deposits), Spent is the materials of the units sold, and Profit and Per hr follow from those. A change in today's price no longer moves them. Crafts not sold through the AH are not counted, and a recipe with nothing recorded as sold shows "-". Before this the row valued every craft you had ever made at today's price.
 

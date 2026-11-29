@@ -147,6 +147,7 @@ end
 local function PaintButton(button)
     local fill, border = {0.06, 0.06, 0.07}, {0.34, 0.34, 0.37}
     if button.hover then fill = {0.10, 0.10, 0.12} end
+    if button.pressed then fill = {0.14, 0.14, 0.16} end
     -- a button can be "ready" (a golden border: what it does is possible now) or "idle" (greyed out: it is not) (SetReady)
     if button.gold then border = GOLD end
     if button.idle then fill = {0.04, 0.04, 0.045} end
@@ -241,13 +242,17 @@ end
 
 local function MakeButton(parent, text, width, height)
     local button = CreateFrame("Button", nil, parent)
+    button.pressed = false
     button:SetSize(width, height)
     button.fill, button.edges = Box(button, {0.06, 0.06, 0.07}, {0.34, 0.34, 0.37})
     button.label = Text(button, nil, TEXT, "CENTER")
     button.label:SetPoint("CENTER")
     button.label:SetText(text)
     button:SetScript("OnEnter", function(self) self.hover = true; PaintButton(self) end)
-    button:SetScript("OnLeave", function(self) self.hover = false; PaintButton(self) end)
+    button:SetScript("OnLeave", function(self) self.hover, self.pressed = false, false; PaintButton(self) end)
+    button:SetScript("OnMouseDown", function(self) self.pressed = true; PaintButton(self) end)
+    button:SetScript("OnMouseUp", function(self) self.pressed = false; PaintButton(self) end)
+    button:SetScript("OnHide", function(self) self.hover, self.pressed = false, false; PaintButton(self) end)
     return button
 end
 
@@ -1460,6 +1465,7 @@ function U.Refresh()
     end
     frame.rankButton:SetShown(info.proc and tab == "cooking")   -- (Cooking only: the other tabs have no Master Chef rank)
     if F.RankUp then F.RankUp.Update(frame) end   -- the "?" beside the X: how to get this profession's next rank
+    if F.Cooldowns then F.Cooldowns.Update(frame) end   -- Transmute / Mooncloth / Salt Shaker: the Rank button's place on the tabs that have one
     frame.refreshButton:SetShown(info.disenchant == true)
     frame.priceButton:SetShown(F.Prices.BothLoaded())
     frame.priceButton.label:SetText("Prices: " .. (F.Prices.Name() or "?"))
@@ -2279,6 +2285,8 @@ local function Build()
     frame.rankButton:SetScript("OnClick", CycleRank)
     frame.rankButton:HookScript("OnEnter", function(self) U.ShowTip(self, U.TIPS.rank) end)
     frame.rankButton:HookScript("OnLeave", function() if type(GameTooltip) == "table" then GameTooltip:Hide() end end)
+    -- the long cooldowns' button in the same place (Cooldowns.lua; the Rank button is Cooking's, this one is Alchemy's, Tailoring's and Leatherworking's)
+    if F.Cooldowns then F.Cooldowns.Attach(frame, U.W.MakeButton, U.W.NewTip, U.W.ShowLines, SIDE, U.TAB_Y) end
 
     frame.profitOnly = MakeCheck(frame, "Profitable only", U.TIPS.profitOnly, SIDE + 6, -CHECK_Y,
         function() Toggle("profitOnly") end)

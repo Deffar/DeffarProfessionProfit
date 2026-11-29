@@ -8,8 +8,8 @@
 -- top up, not limits. Recipes limited by the same material (two recipes both using Tender Wolf Meat) count once,
 -- the larger need; recipes limited by different materials add up. What is bought is the shortfall, rounded up to
 -- the vendor's bundle size, within the stock, the gold held and the bag room (partial stacks, then free slots,
--- always leaving /dpp bags free slots, default 2). With a recipe selected in the open Cooking window the
--- plan is for that recipe alone.
+-- always leaving /dpp bags free slots, default 2). A plain click is for every recipe of the tab; Ctrl-click is for the recipe selected in the
+-- open profession window alone (human, 2026-11-29: the plain click used to be limited to the selection).
 --
 -- Buying follows the pattern of the installed ExtendedVendorForever (Restock.lua:216-310): one BuyMerchantItem
 -- (item index, number of ITEMS, a multiple of the bundle up to GetMerchantItemMaxStack) per batch, then wait for
@@ -192,20 +192,23 @@ end
 -- The shortfalls this vendor can fill: { rows = { { id, name, index, bundle, price, have, target, buy, cost,
 -- for = { recipe names } } }, cost = total copper, short = true when the gold held cut something }, or nil
 -- and why ("api", "nochar").
-function V.Plan(ahMode)
+function V.Plan(ahMode, selectedOnly)
     local offers = V.Offers()
     if not offers then return nil, "api" end
     local char = F.Char()
     if not char then return nil, "nochar" end
 
-    -- With a saved recipe (cooking or engineering) selected in the open profession window the plan is for that recipe
-    -- alone; otherwise for all the recipes of the tab in use (Cooking unless the window's Engineering tab is showing).
-    local selected = F.SelectedRecipeID and F.SelectedRecipeID() or nil
+    -- For all the recipes of the tab in use (Cooking unless the window's Engineering tab is showing). With `selectedOnly` (Ctrl-click) and a saved
+    -- recipe (cooking or engineering) selected in the open profession window, for that recipe alone; with none selected there is nothing to plan
+    -- (`needSelection`).
+    local selected = selectedOnly and F.SelectedRecipeID and F.SelectedRecipeID() or nil
     local pool = F.RecipesOf(char, F.Tab()) or {}   -- (the Enchanting tab has no recipes)
+    local needSelection = false
     if selected then
         local chosen = F.FindRecipe(selected)
         if chosen then pool = { [selected] = chosen } else selected = nil end
     end
+    if selectedOnly and not selected and not ahMode then pool, needSelection = {}, true end
     local IsSupply = SupplyTest(offers)
     local best   -- (the AH plan) { count, profit }: how many crafts earn at the auction house, and the best of them per craft
     if ahMode then
@@ -269,7 +272,7 @@ function V.Plan(ahMode)
     table.sort(covered, function(a, b) return a.recipe < b.recipe end)
     table.sort(unsized, function(a, b) return a.recipe < b.recipe end)
     local plan = { rows = {}, cost = 0, selected = selected and pool[selected].name or nil, reserve = BagReserve(),
-        blocked = blocked, covered = covered, unsized = unsized, groups = {}, ah = best, ahNone = ahMode and not best or nil }
+        blocked = blocked, covered = covered, unsized = unsized, groups = {}, ah = best, ahNone = ahMode and not best or nil, needSelection = needSelection or nil }
     local slotsLeft = FreeSlots()          -- shared by every row: each new stack takes one
     if not slotsLeft then plan.bagUnknown = true end
     local ids = {}
@@ -519,7 +522,7 @@ local function Continue(run)
 end
 
 -- The "+" click: buys the whole plan shown in the tooltip. Returns true when a purchase was started.
-function V.Buy(ahMode)
+function V.Buy(ahMode, selectedOnly)
     if V.run then return false, "already buying" end
     if not V.open then return false, "no vendor window" end
     if type(InCombatLockdown) == "function" and InCombatLockdown() then
@@ -530,8 +533,12 @@ function V.Buy(ahMode)
         F.Print("this client has no BuyMerchantItem: the + button cannot buy.")
         return false, "api"
     end
-    local plan, why = V.Plan(ahMode)
+    local plan, why = V.Plan(ahMode, selectedOnly)
     if not plan then F.Print("cannot read the vendor (" .. tostring(why) .. ").") return false, why end
+    if plan.needSelection then
+        F.Print("select a recipe in the profession window first: Ctrl-click buys for the selected recipe only.")
+        return false, "noselection"
+    end
     if plan.bagUnknown then
         F.Print("cannot read your bag space or a stack size, so nothing is bought (the + button keeps " .. plan.reserve .. " bag slots free).")
         return false, "bags"
@@ -559,6 +566,7 @@ end
 -- (V.WhyEmpty) is the longer one.
 local function IdleLines(plan)
     if not plan then return { "Cannot read this vendor." } end
+    if plan.needSelection then return { "Select a recipe first." } end
     if plan.ahNone then return { "No profitable AH craft here for what you hold." } end
     if plan.bagUnknown then return { "Cannot read your bag space." } end
     if plan.bagShort then return { "No bag space." } end
@@ -571,11 +579,12 @@ local function Tip(button)
     if type(GameTooltip) ~= "table" then return end
     local S = F.Style   -- the palette every Profession Profit tooltip uses (Style.lua), not colours of its own
     local ahMode = type(IsShiftKeyDown) == "function" and IsShiftKeyDown() == true   -- Shift held: the AH plan (BestAH)
-    local plan = V.Plan(ahMode)
+    local selectedOnly = not ahMode and type(IsControlKeyDown) == "function" and IsControlKeyDown() == true   -- Ctrl held: the selected recipe alone
+    local plan = V.Plan(ahMode, selectedOnly)
     GameTooltip:SetOwner(button, "ANCHOR_CURSOR_RIGHT")
     GameTooltip:ClearLines()
     S.StartRules()
-    S.Title(GameTooltip, ahMode and "Buy materials (AH)" or "Buy materials")
+    S.Title(GameTooltip, ahMode and "Buy materials (AH)" or (selectedOnly and "Buy materials (selected)" or "Buy materials"))
     if ahMode and plan and plan.ah then S.Line(GameTooltip, "AH crafts", tostring(plan.ah.count)) end
     if V.run then
         S.Reason(GameTooltip, "Buying...")
@@ -609,8 +618,9 @@ local function Tip(button)
         if plan.bagShort then S.Reason(GameTooltip, "Limited by bag space.") end
         if plan.bagUnknown then S.Reason(GameTooltip, "Cannot read bag space or stack size" .. (plan.unreadable and (": " .. plan.unreadable) or "") .. ".") end
     end
-    if not V.run and not ahMode then   -- (the hint is under a blank line, as the other hints are)
+    if not V.run and not ahMode then   -- (the hints are under a blank line, as the other hints are)
         GameTooltip:AddLine(" ")
+        if not selectedOnly then S.Hint(GameTooltip, "Ctrl-click: Buy materials (selected)") end
         S.Hint(GameTooltip, "Shift-click: Buy materials (AH)")
     end
     GameTooltip:Show()
@@ -631,9 +641,12 @@ function V.EnsureButton()
     button:SetPoint("BOTTOMLEFT", parent, "BOTTOMRIGHT", 4, 30)   -- outside the merchant window's right edge, near its bottom (the Create All "+" sits at the profession window's bottom right too)
     button.accent = F.UI.W.GOLD
     button.label:SetTextColor(F.UI.W.GOLD[1], F.UI.W.GOLD[2], F.UI.W.GOLD[3])
-    button:SetScript("OnClick", function() V.Buy(type(IsShiftKeyDown) == "function" and IsShiftKeyDown() == true) end)
+    button:SetScript("OnClick", function()
+        local shift = type(IsShiftKeyDown) == "function" and IsShiftKeyDown() == true
+        V.Buy(shift, not shift and type(IsControlKeyDown) == "function" and IsControlKeyDown() == true)   -- Shift: the AH plan; Ctrl: the selected recipe
+    end)
     button:HookScript("OnEnter", Tip)
-    -- Shift pressed or released over the button: its tooltip is redrawn (the AH plan shows while Shift is held)
+    -- Shift or Ctrl pressed or released over the button: its tooltip is redrawn (the AH plan shows while Shift is held, the selected recipe's while Ctrl is)
     if F.Has(button, "RegisterEvent") then
         button:RegisterEvent("MODIFIER_STATE_CHANGED")
         button:SetScript("OnEvent", function(self)

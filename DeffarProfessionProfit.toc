@@ -3,7 +3,7 @@
 ## Notes: Shows which of your profession recipes earn the most gold per hour, with one-click buttons to buy materials and craft your best recipe (/dpp).
 ## Author: Deffar
 ## Category: Professions
-## Version: 0.48.1
+## Version: 0.49.0
 ## OptionalDeps: Auctionator, TradeSkillMaster
 ## IconTexture: Interface\AddOns\DeffarProfessionProfit\icon.tga
 ## SavedVariables: DeffarProfessionProfitDB
@@ -28,6 +28,7 @@ MaterialVendorData.lua
 MaterialVendors.lua
 RankUpData.lua
 RankUp.lua
+Cooldowns.lua
 Craft.lua
 Minimap.lua
 Core.lua

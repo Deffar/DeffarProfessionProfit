@@ -108,6 +108,7 @@ local function Initialize()
     F.HookCrafts()        -- Create All prints how long the batch takes (Data.lua)
     F.Sales.Hook()        -- postings and the mail of sold auctions feed the AH sales tab (Sales.lua)
     F.Minimap.Create()    -- the button on the minimap (Minimap.lua)
+    F.Cooldowns.Start()   -- "[item] is ready!" in chat when Transmute, Mooncloth or the Salt Shaker can be used (Cooldowns.lua)
 end
 
 ---------------------------------------------------------------------------
@@ -668,6 +669,8 @@ SlashCmdList.DEFFARPROFESSIONPROFIT = function(message)
     elseif command == "minimap" then
         local on = F.Minimap.Toggle(argument == "on" and true or argument == "off" and false or nil)
         F.Print("the minimap button is now " .. (on and "shown." or "hidden.") .. (on and not F.Minimap.button and " (this client has no minimap to put it on.)" or ""))
+    elseif command == "cooldowns" then
+        F.Cooldowns.Debug()
     elseif command == "status" then
         Status()
     else

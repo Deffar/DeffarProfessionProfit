@@ -96,6 +96,29 @@ function W.Pulse(point)
     return true
 end
 
+-- Brings the pin into view on the open world map. PanAndZoomTo zooms in a step at EVERY call, so a player who pressed the Ctrl-click again and again
+-- ended with the pin outside the zoomed map (human report 2026-11-29): the first call on a map zooms and pans, later ones on the same map (until the
+-- map is closed) only pan. The zoom is not read back from the map, so a map the player zoomed by hand is panned to the pin and left at that zoom.
+function W.Show(frame, point)
+    local x, y = point.x / 100, point.y / 100
+    if W.zoomedMap == point.map then
+        if F.Has(frame, "PanTo") then
+            frame:PanTo(x, y)
+        elseif F.Table(frame.ScrollContainer) and F.Has(frame.ScrollContainer, "SetPanTarget") then
+            frame.ScrollContainer:SetPanTarget(x, y)
+        end
+        return
+    end
+    if F.Has(frame, "PanAndZoomTo") then
+        frame:PanAndZoomTo(x, y)
+        W.zoomedMap = point.map
+        if not W.hooked and F.Has(frame, "HookScript") then   -- a closed map starts at its own zoom again
+            W.hooked = true
+            frame:HookScript("OnHide", function() W.zoomedMap = nil end)
+        end
+    end
+end
+
 -- Pins the point, or takes the pin away when it is already there. Returns "set" or "cleared", or nil and why ("api": the client lacks a call,
 -- "map": that map takes no pin).
 function W.Toggle(point)
@@ -119,7 +142,7 @@ function W.Toggle(point)
         if F.Table(frame) and F.Has(_G.C_Timer, "After") then
             _G.C_Timer.After(0.1, function()
                 if frame:IsShown() and frame:GetMapID() == point.map then
-                    if F.Has(frame, "PanAndZoomTo") then frame:PanAndZoomTo(point.x / 100, point.y / 100) end
+                    W.Show(frame, point)
                     W.Pulse(point)
                 end
             end)

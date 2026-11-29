@@ -248,13 +248,20 @@ local function EnforceQuantity(itemID, target, tries)
     end)
 end
 
+-- What is held of a material of the list now: the bags, but never less than what was held at the click plus what the "You won an auction" notifications
+-- added up to (the bags lag behind a purchase). Human report 2026-11-29: after buying 519 murloc eyes the crab meat's window said "quantity set to 64"
+-- (the eyes' crafts were counted as the 128 units still listed / 2, the 519 bought not yet in the bags), not the 259 it had been told before.
+local function HeldNow(a, id)
+    return math.max(F.Owned(id), (a.owned0 or 0) + (a.won or 0))
+end
+
 -- The crafts the auction house lets this material make, from what its listings held when they were last read (`units` under the limit, `seenHeld`
 -- what was in the bags then) and what is in the bags NOW: units bought since are no longer there to buy, and what is held counts. Worked out when
 -- asked, never kept: right after a purchase the bags may not have the bought units yet, and a number kept from then is wrong (human report
 -- 2026-11-26: "murloc eye allows only 11 crafts" after buying 500 eyes). nil until the material's listings have been read.
 local function CraftsOf(a, id)
     if not (a and a.seenHeld) then return nil end
-    local now = F.Owned(id)
+    local now = HeldNow(a, id)
     local bought = math.max(0, now - (a.owned0 or 0))   -- bought since the click: what was held before it counts for nothing
     local unitsLeft = math.max(0, (a.units or 0) - math.max(0, now - a.seenHeld))
     local remainingNow = math.max(0, (a.need or 0) - bought)
@@ -368,7 +375,7 @@ local function EvaluateDepth(itemID)
     local target = math.min(depth.units, remaining)
     -- the crafts the units under the limit make; the list's fewest decides: a material that is plentiful is only bought for the crafts the scarcest
     -- one allows (2 Murloc Eye and 1 Tender Crab Meat a craft: 108 eyes make 54 crafts, so 54 crab meat, not hundreds)
-    local held = F.Owned(itemID)   -- (kept for CraftsOf's "bought since" and /dpp depth; never counted toward what is wanted)
+    local held = HeldNow(active, itemID)   -- (kept for CraftsOf's "bought since" and /dpp depth; never counted toward what is wanted)
     local craftsHere = math.floor((gained + math.min(depth.units, remaining)) / qty)
     local limitedBy
     if list then

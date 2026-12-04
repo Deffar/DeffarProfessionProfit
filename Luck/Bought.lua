@@ -139,8 +139,8 @@ function B.AddLot(id, quantity, unit)
     local list = Lots(id, true)
     if not list then return end
     local last = list[#list]
-    if GoodLot(last) and math.abs(last.p - unit) < 0.5 then
-        last.q = last.q + quantity   -- the same price as the newest lot: one lot
+    if GoodLot(last) and last.p == unit then
+        last.q = last.q + quantity   -- exactly the same price as the newest lot: one lot (a different price is a lot of its own: a ledger does not blend purchases)
     else
         list[#list + 1] = { q = quantity, p = unit, t = F.Now() }
     end
@@ -209,6 +209,15 @@ function B.Record(id, quantity, copper)
     B.last = { id = id, quantity = quantity, copper = copper, time = GetTime() }
 end
 
+-- A purchase at a vendor (Vendor.lua, the "+" button): `units` bought for `copper` in all. It is a lot like any purchase, and the gold that left the purse
+-- for it is marked used, so a purchase at the auction house made around the same time is not charged for it (Flush).
+function B.RecordVendor(id, units, copper)
+    if not (F.Integer(id, 1, MAX) and F.Integer(units, 1, MAX) and F.Number(copper) and copper >= 0) then return false end
+    B.Record(id, units, copper)
+    B.IgnoreSpend(copper)
+    return true
+end
+
 -- The average unit price paid for an item and how many units that covers; nil when nothing was tracked.
 function B.Average(id)
     local entry = F.db and type(F.db.bought) == "table" and F.db.bought[id]
@@ -235,11 +244,15 @@ function B.Flush()
     for _, drop in ipairs(B.drops) do
         if not drop.used and drop.time >= from then spend = spend + drop.amount; used[#used + 1] = drop end
     end
+    local tracked = false   -- (a purchase of something that is not a material only takes its share of the gold: it is not kept)
+    for _, line in ipairs(B.pending) do if not line.ignored then tracked = true end end
     if spend <= 0 then
-        retries = retries + 1
-        if retries <= MAX_RETRIES then Schedule(FLUSH_DELAY) return end   -- the purse may not have updated yet
-        retries = 0
-        B.skipped.nomoney = (B.skipped.nomoney or 0) + #B.pending
+        if tracked then
+            retries = retries + 1
+            if retries <= MAX_RETRIES then Schedule(FLUSH_DELAY) return end   -- the purse may not have updated yet
+            retries = 0
+            B.skipped.nomoney = (B.skipped.nomoney or 0) + #B.pending
+        end
         B.pending = {}
         return
     end
@@ -247,11 +260,78 @@ function B.Flush()
     for _, drop in ipairs(used) do drop.used = true end
     local weights, total = {}, 0
     for index, line in ipairs(B.pending) do
-        weights[index] = line.quantity * (F.AuctionPrice(line.id) or 1)
+        weights[index] = line.quantity * ((line.id and F.AuctionPrice(line.id)) or 1)
         total = total + weights[index]
     end
-    for index, line in ipairs(B.pending) do B.Record(line.id, line.quantity, spend * weights[index] / total) end
+    for index, line in ipairs(B.pending) do
+        if not line.ignored then B.Record(line.id, line.quantity, spend * weights[index] / total) end
+    end
     B.pending = {}
+end
+
+-- Gold that left the purse for something that is not a purchase (an auction's deposit, Sales.lua): the unused drop of exactly that amount is marked used,
+-- so no purchase is charged for it.
+function B.IgnoreSpend(amount)
+    if not (F.Number(amount) and amount > 0) then return false end
+    local now = GetTime()
+    for index = #B.drops, 1, -1 do
+        local drop = B.drops[index]
+        if not drop.used and drop.amount == amount and now - drop.time <= 30 then drop.used = true; return true end
+    end
+    return false
+end
+
+---------------------------------------------------------------------------
+-- The quote trace (/dpp quotetrace). The exact price of a commodity purchase may be told by COMMODITY_PRICE_UPDATED(unitPrice, totalPrice) between
+-- C_AuctionHouse.StartCommoditiesPurchase(itemID, quantity) and ConfirmCommoditiesPurchase(itemID, quantity). Only FOR-0180 saw the event (payload "41 41",
+-- meaning not confirmed), so NOTHING USES IT yet: this only prints, in order, what the client does, for the human to run one purchase of more than one
+-- unit, a repeated one and a cancelled one (AGENTS.md API research gate; plans/api-facts.md FOR-0180).
+---------------------------------------------------------------------------
+
+B.quoteTrace = false
+B.quoteSeen = { start = 0, confirm = 0, price = 0 }
+local quoteHooked = false
+
+local function Trace(text)
+    if B.quoteTrace then F.Print("quote: " .. text) end
+end
+
+-- COMMODITY_PRICE_UPDATED(unitPrice, totalPrice)
+function B.OnQuote(unit, total)
+    B.quoteSeen.price = B.quoteSeen.price + 1
+    B.lastQuote = { unit = unit, total = total, time = GetTime() }
+    Trace("COMMODITY_PRICE_UPDATED unit=" .. tostring(unit) .. " total=" .. tostring(total))
+end
+
+function B.HookQuote()
+    if quoteHooked then return true end
+    local api = _G.C_AuctionHouse
+    if not (type(api) == "table" and type(hooksecurefunc) == "function") then return false end
+    local hooked = 0
+    if F.Has(api, "StartCommoditiesPurchase") then
+        hooksecurefunc(api, "StartCommoditiesPurchase", function(item, quantity)
+            B.quoteSeen.start = B.quoteSeen.start + 1
+            Trace("StartCommoditiesPurchase item=" .. tostring(item) .. " quantity=" .. tostring(quantity))
+        end)
+        hooked = hooked + 1
+    end
+    if F.Has(api, "ConfirmCommoditiesPurchase") then
+        hooksecurefunc(api, "ConfirmCommoditiesPurchase", function(item, quantity)
+            B.quoteSeen.confirm = B.quoteSeen.confirm + 1
+            Trace("ConfirmCommoditiesPurchase item=" .. tostring(item) .. " quantity=" .. tostring(quantity))
+        end)
+        hooked = hooked + 1
+    end
+    quoteHooked = hooked > 0
+    return quoteHooked
+end
+
+function B.ToggleQuoteTrace()
+    B.quoteTrace = not B.quoteTrace
+    local hooked = B.HookQuote()
+    F.Print("quote trace " .. (B.quoteTrace and "ON" or "off") .. ((B.quoteTrace and not hooked) and " (the purchase functions are not there yet: open the auction house)" or "")
+        .. ". Seen so far: " .. B.quoteSeen.start .. " start, " .. B.quoteSeen.price .. " price, " .. B.quoteSeen.confirm .. " confirm.")
+    return B.quoteTrace
 end
 
 -- AUCTION_HOUSE_SHOW_COMMODITY_WON_NOTIFICATION(item, quantity). When the item is a cooking material it is
@@ -259,8 +339,16 @@ end
 function B.OnPurchase(item, quantity)
     if not F.Integer(quantity, 1, MAX) then return nil end
     B.seen = B.seen + 1
+    Trace("WON_NOTIFICATION item=" .. tostring(item) .. " quantity=" .. tostring(quantity))
     local id = B.Resolve(item)
-    if not id then return Skip("notamaterial") end
+    if not id then
+        -- not a material: skipped, but it still shares the gold of purchases made together with it (its price from the link, when there is one)
+        Skip("notamaterial")
+        local other = type(item) == "number" and item or (F.String(item) and tonumber(item:match("|Hitem:(%d+)")) or nil)
+        B.pending[#B.pending + 1] = { time = GetTime(), id = F.Integer(other, 1, MAX) and other or nil, quantity = quantity, ignored = true }
+        Schedule(FLUSH_DELAY)
+        return nil
+    end
     B.pending[#B.pending + 1] = { time = GetTime(), id = id, quantity = quantity }
     Schedule(FLUSH_DELAY)
     -- a list's material that was just bought: its depth is looked at again (the bags lag, so the units bought count as gained, Shopping.lua)

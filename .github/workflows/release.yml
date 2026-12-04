@@ -19,7 +19,8 @@ jobs:
       - name: Build the addon zip
         run: |
           mkdir DeffarProfessionProfit
-          cp ./*.lua ./*.toc ./*.tga ./CHANGELOG.md DeffarProfessionProfit/
+          # every tracked file except the repo's own (dotfiles, README.md), folders kept: the addon's files live in Core, Craft, Luck, Professions, Settings and Vendors
+          git ls-files | grep -v -e '^\.' -e '^README\.md$' | xargs -I{} cp --parents {} DeffarProfessionProfit/
           zip -r DeffarProfessionProfit.zip DeffarProfessionProfit
 
       - name: Create the release

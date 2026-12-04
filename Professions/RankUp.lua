@@ -189,11 +189,11 @@ function R.Click(key)
     return true
 end
 
--- The golden "?" at the top right, left of the X button (22 wide at 8 from the edge): a square box with a gold "?". `make` is UI.lua's MakeButton,
+-- The golden "?" at the top right, left of the gear (Settings\Settings.lua), which is left of the X button (22 wide at 8 from the edge): a square box with a gold "?". `make` is UI.lua's MakeButton,
 -- `showTip(self, lines)` UI.lua's tooltip shower; the button shows for a tab that has a next rank to tell about (R.Update).
 function R.Attach(frame, make, newTip, showLines)
     local button = make(frame, "?", 18, 18)
-    button:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -36, -6)
+    button:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -64, -6)
     button.label:SetTextColor(1, 0.82, 0)
     button:SetScript("OnClick", function() R.Click(F.Tab()) end)
     button:HookScript("OnEnter", function(self)

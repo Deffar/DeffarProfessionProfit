@@ -138,6 +138,30 @@ local function Migrate(entry)
 end
 L.Migrate = Migrate   -- (tests)
 
+-- THE LEDGER (human decision 2026-12-04, Codex design review): the money tracking is a record of the gold really spent and gained, fixed at the time of
+-- each craft and never recomputed from an average or from today's price. The data saved before it (entry.ranks, entry.mats, entry.res) is the OLD data: it is
+-- never written to again, never deleted, and is shown only when the window's "Old data" box is ticked (F.db.luckOld, default off), merged with the new.
+-- A craft writes to entry.ledger = { ranks = { [rank] = bucket }, mats = {}, res = {} }. A bucket (per rank) holds, all copper unless it says units:
+--   counts       c crafts, x extra results, o crafts with another quantity
+--   COST set     every craft whose materials all had a price:  mk crafts, mp copper paid (from recorded purchases, first in first out), mo copper of OWN
+--                materials (the units no purchase covered: looted, gathered, bought before tracking), valued at the market price at craft time, mq units made
+--   VENDOR set   crafts of the COST set whose result a vendor buys:  k crafts, sp and so (the same two parts), g the vendor value of the units made (recorded
+--                when made), e the average craft's value at this rank (a statistic), kt the seconds those crafts took (the casting time of each, fixed when
+--                it was made: never the latest measurement applied to the whole history, which made the per-hour figure jump with every cast), kn how many
+--                crafts kt covers (a bucket whose kt covers fewer crafts than k, from before kn existed, gets the rest at the time per craft: see Secs); u = crafts left out of it
+--   AH set       crafts of the COST set whose result had an AH price at craft time:  hk crafts, hp and ho (the two parts), hq units, hg what those units were
+--                worth then at the AH, less its cut, ht the seconds those crafts took, hn how many crafts ht covers; the AH price is kept for every craft, whatever the item's "sold at the AH" box says
+-- Spent of a view = purchased + (own, when the window's "Own materials" box is ticked: F.db.luckOwn, default on), over that view's crafts only, so Spent
+-- and Gained always cover the same crafts. The three sets overlap (one craft is in all it qualifies for): they are never added together.
+-- Old buckets have no such split: FromOld gives a COPY in the same shape (the unsplit copper in su / mu, and an estimate of the units), never touching the saved one.
+local function Led(entry)
+    if type(entry.ledger) ~= "table" then entry.ledger = {} end
+    for _, key in ipairs({ "ranks", "mats", "res" }) do
+        if type(entry.ledger[key]) ~= "table" then entry.ledger[key] = {} end
+    end
+    return entry.ledger
+end
+
 local function Entry(root, id, recipe, normal, prof)
     local entry = root[id]
     if type(entry) ~= "table" then entry = { rule = 2 }; root[id] = entry end   -- a new entry starts on the new rule
@@ -145,20 +169,44 @@ local function Entry(root, id, recipe, normal, prof)
     entry.name, entry.out, entry.y = recipe.name, recipe.out, normal
     entry.prof = prof ~= "cooking" and prof or nil
     if type(entry.ranks) ~= "table" then entry.ranks = {} end
+    Led(entry)
     return entry
 end
 
 -- Counters are whole numbers; the money fields are copper and may carry a fraction (expected gain).
 local function Money(value) return F.Number(value) and value >= 0 and value or 0 end
+local function Int(value) return F.Integer(value, 0, MAX) and value or 0 end
 
-local function Bucket(entry, rank)
-    local b = entry.ranks[rank]
-    if type(b) ~= "table" then b = {}; entry.ranks[rank] = b end
-    for _, key in ipairs({ "c", "x", "o", "k", "u" }) do
+local BUCKET_COUNTS = { "c", "x", "o", "k", "u", "mk", "hk", "kn", "hn" }
+local BUCKET_MONEY = { "sp", "so", "g", "e", "mp", "mo", "mq", "hp", "ho", "hq", "hg", "kt", "ht" }
+
+-- `seconds`: the casting time of a craft being added. A ledger bucket saved before the times were kept (kt or ht is nil) gets them from its crafts at this time, once:
+-- an estimate, so the seconds of the old crafts are not missing from the per-hour figure (human report 2026-12-04: 1304 g/hr for about 90).
+local function Bucket(entry, rank, seconds)
+    local ranks = Led(entry).ranks
+    local b = ranks[rank]
+    if type(b) ~= "table" then b = {}; ranks[rank] = b end
+    -- A bucket from before the counts kn and hn existed: kt and ht may be missing, or cover only the crafts made since they were kept (a bucket saved in between lost the
+    -- seconds of the earlier ones: the lifetime row showed 286 g/hr for about 93). Its seconds are raised to its crafts at this time per craft, once.
+    if b.kn == nil and Int(b.k) > 0 then b.kt = math.max(Money(b.kt), Int(b.k) * (seconds or F.DEFAULT_CAST)); b.kn = Int(b.k) end
+    if b.hn == nil and Int(b.hk) > 0 then b.ht = math.max(Money(b.ht), Int(b.hk) * (seconds or F.DEFAULT_CAST)); b.hn = Int(b.hk) end
+    for _, key in ipairs(BUCKET_COUNTS) do
         if not F.Integer(b[key], 0, MAX) then b[key] = 0 end
     end
-    for _, key in ipairs({ "s", "g", "e" }) do b[key] = Money(b[key]) end
+    for _, key in ipairs(BUCKET_MONEY) do b[key] = Money(b[key]) end
     return b
+end
+
+-- An OLD bucket as a copy in the ledger's shape. Its money is not split into purchased and own: it is kept apart (su, mu) and counts whatever the
+-- "Own materials" box says. Its units are estimated from the bucket's own average when they were not kept (mq); `ek`, `eu`, `eq` are what the AH view
+-- values at today's price, as the old view did (an estimate, and only while the "Old data" box is ticked).
+local function FromOld(entry, b)
+    local y = F.Integer(entry.y, 1, MAX) and entry.y or 1
+    local c, x, o, k, u = Int(b.c), Int(b.x), Int(b.o), Int(b.k), Int(b.u)
+    local mk = b.mk ~= nil and Int(b.mk) or k
+    local mu = b.ms ~= nil and Money(b.ms) or Money(b.s)
+    local mq = b.mq ~= nil and Money(b.mq) or k * (y + (c > 0 and x / c or 0))
+    return { c = c, x = x, o = o, k = k, u = u, su = Money(b.s), g = Money(b.g), e = Money(b.e), mk = mk, mu = mu, mq = mq, ek = mk, eu = mu, eq = mq }
 end
 
 -- What one craft of the recipe costs in materials and what one of the food sells for to a vendor. A
@@ -182,37 +230,39 @@ end
 
 -- Uses the materials of one craft: each reagent from the oldest purchases first (Bought.Take), any units
 -- no purchase covers (looted, gathered, bought before lots were kept) at the market price. Returns the copper the craft cost, or nil
--- when some unit has no price at all; and, always, what was used: { { id, units, copper, market = units priced at market } }.
+-- when some unit has no price at all; and, always, what was used: { { id, units, copper, market = units priced at market } }; and how many of the
+-- copper were units no purchase covered (own materials, at the market price).
 -- The lots are used up even when the cost is unknown: the materials are gone.
 local function CraftCost(recipe)
-    if type(recipe.r) ~= "table" or #recipe.r == 0 then return nil, {} end
-    local total, known, used = 0, true, {}
+    if type(recipe.r) ~= "table" or #recipe.r == 0 then return nil, {}, 0 end
+    local total, known, used, ownTotal = 0, true, {}, 0
     for _, reagent in ipairs(recipe.r) do
         local _, _, _, id = L.MaterialPrice(reagent)
         if not id then id = type(reagent.ids) == "table" and reagent.ids[1] or nil end
         local qty = tonumber(reagent.qty) or 1
         if F.Integer(id, 1, MAX) then
             local copper, taken, left = F.Bought.Take(id, qty)
-            local market = 0
+            local market, own = 0, 0
             if left > 0 then
                 local unit = F.UnitCost(id)
-                if unit then copper = copper + left * unit; market = left else known = false end
+                if unit then own = left * unit; copper = copper + own; market = left else known = false end
             end
             total = total + copper
+            ownTotal = ownTotal + own
             used[#used + 1] = { id = id, units = qty, copper = copper, market = market }
         else
             known = false
         end
     end
-    return known and total or nil, used
+    return known and total or nil, used, ownTotal   -- (the third value: how much of the total is own materials, valued at market)
 end
 
 -- Adds one craft's materials to an entry's running totals: entry.mats[itemID] = { n = units used, c = copper they cost, m = of them at market }.
 local function AddMaterials(entry, used)
-    if type(entry.mats) ~= "table" then entry.mats = {} end
+    local mats = Led(entry).mats
     for _, line in ipairs(used) do
-        local m = entry.mats[line.id]
-        if type(m) ~= "table" then m = { n = 0, c = 0, m = 0 }; entry.mats[line.id] = m end
+        local m = mats[line.id]
+        if type(m) ~= "table" then m = { n = 0, c = 0, m = 0 }; mats[line.id] = m end
         m.n, m.c, m.m = m.n + line.units, m.c + line.copper, m.m + line.market
     end
 end
@@ -229,6 +279,51 @@ end
 local function Skip(reason)
     L.skipped[reason] = (L.skipped[reason] or 0) + 1
     return nil, reason
+end
+
+-- The units crafted, with what they cost, waiting to be sold (F.db.crafted[item ID] = { { q = units, p = purchased copper, o = own copper }, ... }, oldest first;
+-- p is nil for a craft whose cost was unknown). A craft adds a lot; a sale of the item at the auction house takes its units from the oldest lots (first in first
+-- out), so the crafting cost of a sale is the cost of the units that really were sold, fixed when the sale is taken and never an average (Sales.lua OnTake).
+-- At most MAX_CRAFTED_LOTS lots an item; past that the two oldest are added together.
+local MAX_CRAFTED_LOTS = 300
+
+local function PushCrafted(out, units, paid, own)
+    if not (F.db and F.Integer(out, 1, MAX) and F.Integer(units, 1, MAX)) then return end
+    if type(F.db.crafted) ~= "table" then F.db.crafted = {} end
+    local list = F.db.crafted[out]
+    if type(list) ~= "table" then list = {}; F.db.crafted[out] = list end
+    list[#list + 1] = { q = units, p = paid, o = paid and own or nil }
+    while #list > MAX_CRAFTED_LOTS do
+        local a, b = list[1], list[2]
+        a.q = a.q + b.q
+        if a.p ~= nil and b.p ~= nil then a.p, a.o = a.p + b.p, (a.o or 0) + (b.o or 0) else a.p, a.o = nil, nil end
+        table.remove(list, 2)
+    end
+end
+
+-- A sale of `units` of an item: takes them from the oldest lots. Returns { units = how many had a known cost, p = their purchased copper, o = their own copper }.
+function L.TakeCrafted(out, units)
+    local result = { units = 0, p = 0, o = 0 }
+    local list = F.db and type(F.db.crafted) == "table" and F.Integer(out, 1, MAX) and F.db.crafted[out] or nil
+    if type(list) ~= "table" or not F.Integer(units, 1, MAX) then return result end
+    local left = units
+    while left > 0 and #list > 0 do
+        local lot = list[1]
+        if type(lot) ~= "table" or not F.Number(lot.q) or lot.q <= 0 then
+            table.remove(list, 1)
+        else
+            local n = math.min(lot.q, left)
+            if lot.p ~= nil then
+                local share = n / lot.q
+                result.units, result.p, result.o = result.units + n, result.p + lot.p * share, result.o + (lot.o or 0) * share
+                lot.p, lot.o = lot.p - lot.p * share, lot.o and (lot.o - lot.o * share) or nil
+            end
+            lot.q = lot.q - n
+            left = left - n
+            if lot.q <= 0 then table.remove(list, 1) end
+        end
+    end
+    return result
 end
 
 -- Counts one craft of itemID that produced `quantity` items. Returns the recipe ID and what it was
@@ -270,24 +365,37 @@ function L.Record(itemID, quantity)
     elseif quantity == normal + 1 then kind, field = "extra", "c" end
     -- The money outcome counts every craft whatever its quantity: the cost of one craft, and what the
     -- items it really made sell for to a vendor, next to what the average craft at this rank would make.
-    local cost, used = CraftCost(recipe)
+    local known, used, ownTotal = CraftCost(recipe)   -- (what the materials cost, whether or not any result has a price: the COST set)
+    local paid = known and (known - ownTotal) or nil
     local sell = F.Integer(recipe.out, 1, MAX) and F.ItemMeta(recipe.out).sell or nil
-    if not sell then cost = nil end                            -- (the vendor price is not loaded yet)
-    if cost and not proc and sell == 0 then cost = nil end   -- nothing a vendor buys (a material such as powder): no money figures
+    local vendorOK = known ~= nil and sell ~= nil and not (not proc and sell == 0)   -- (a result no vendor buys, a powder, has no vendor figures; no price loaded yet: none either)
+    local ahPrice = F.Integer(recipe.out, 1, MAX) and F.AuctionPrice(recipe.out) or nil
+    local ahOK = known ~= nil and F.Number(ahPrice) and ahPrice > 0
+    local seconds = F.CraftSeconds(found)   -- (this craft's casting time, as measured just before: the cast finishes before its "You create" line)
+    PushCrafted(recipe.out, quantity, paid, ownTotal)   -- (the units wait to be sold: Sales.lua takes their cost with the sale)
     for _, scope in ipairs({ "session", "char", "life" }) do
         local root = L.Root(scope)
         if root then
             local entry = Entry(root, found, recipe, normal, prof)
-            local b = Bucket(entry, rank)
+            local b = Bucket(entry, rank, seconds)
             if kind == "other" then b.o = b.o + 1
             else
                 b.c = b.c + 1
                 if kind == "extra" then b.x = b.x + 1 end
             end
-            if cost then
+            if known then
                 AddMaterials(entry, used)
+                b.mk, b.mp, b.mo, b.mq = b.mk + 1, b.mp + paid, b.mo + ownTotal, b.mq + quantity
+                if ahOK then   -- the AH price AT THIS CRAFT, kept for ever (the ledger)
+                    b.hk, b.hp, b.ho, b.hq = b.hk + 1, b.hp + paid, b.ho + ownTotal, b.hq + quantity
+                    b.ht, b.hn = b.ht + seconds, b.hn + 1
+                    b.hg = b.hg + quantity * ahPrice * (1 - F.AH_CUT)
+                end
+            end
+            if vendorOK then
                 b.k = b.k + 1
-                b.s = b.s + cost
+                b.sp, b.so = b.sp + paid, b.so + ownTotal
+                b.kt, b.kn = b.kt + seconds, b.kn + 1
                 b.g = b.g + quantity * sell
                 b.e = b.e + (proc and sell * (normal + F.Calc.Chance(rank)) or quantity * sell)     -- the average craft: the normal quantity plus one with chance p
             else
@@ -410,6 +518,7 @@ end
 -- the materials spent divided by the units those crafts made, the normal quantity and the extra results together.
 function L.UnitCosts()
     local byName, byId = {}, {}
+    local own = not (F.db and F.db.luckOwn == false)
     local function Put(map, key, spent, units)
         if key == nil then return end
         local e = map[key]
@@ -417,13 +526,20 @@ function L.UnitCosts()
         e.s, e.u = e.s + spent, e.u + units
     end
     for _, entry in pairs(L.Root("life") or {}) do
-        if type(entry) == "table" and entry.prof ~= "enchanting" and type(entry.ranks) == "table" then
-            local y = F.Integer(entry.y, 1, MAX) and entry.y or 1
+        if type(entry) == "table" and entry.prof ~= "enchanting" then
+            Migrate(entry)
             local spent, units = 0, 0
-            for _, b in pairs(entry.ranks) do
-                if type(b) == "table" and F.Number(b.k) and b.k > 0 and F.Number(b.c) and b.c > 0 and F.Number(b.s) then
-                    spent = spent + b.s
-                    units = units + b.k * (y + (F.Number(b.x) and b.x or 0) / b.c)   -- units per craft: y, plus the extra results' share
+            local led = type(entry.ledger) == "table" and type(entry.ledger.ranks) == "table" and entry.ledger.ranks or {}
+            for _, b in pairs(led) do
+                if type(b) == "table" and Int(b.mk) > 0 and Money(b.mq) > 0 then
+                    spent = spent + Money(b.mp) + (own and Money(b.mo) or 0)
+                    units = units + Money(b.mq)   -- the units those crafts really made, extras included
+                end
+            end
+            for _, raw in pairs(type(entry.ranks) == "table" and entry.ranks or {}) do   -- the old data: an estimate, for the sales it cost nothing yet
+                if type(raw) == "table" then
+                    local b = FromOld(entry, raw)
+                    if b.mk > 0 and b.mq > 0 then spent = spent + b.mu; units = units + b.mq end
                 end
             end
             if units > 0 then
@@ -452,59 +568,103 @@ end
 -- Totals
 ---------------------------------------------------------------------------
 
--- Adds up a scope for one recipe (filterID) or all, of one profession (`prof`, default cooking). Returns
+-- Adds up a scope for one recipe (filterID) or all, of one profession (`prof`, default cooking). The ledger's buckets are always added; the OLD data (entry.ranks,
+-- mats, res) only when the window's "Old data" box is ticked (F.db.luckOld). `Own materials` (F.db.luckOwn, default on) decides whether the own part of the
+-- cost counts in Spent. Returns
 -- { items = { one per recipe, most crafts first: { id, name, out, y, c, x, o, expected, z, sd, worth,
 --       s, g, e, k, u, ranks = { [rank] = { c, x, o, stats = Calc.LuckStats } } } },
 --   ranks = the same per-rank sums over every item, total = { c, x, o, expected, variance, z, sd, s, g, e, k, u },
 --   recipes = how many recipes, worth = copper the extras are worth above or below the average
---   (vendor price of the food), worthKnown = false when a sell price was not loaded yet }
--- Money, all copper: s = material cost of the priced crafts (prices when cooked), g = vendor value of the
--- items those crafts made, e = what the average craft at that rank would have made, k = priced crafts,
--- u = crafts that could not be priced (a price was unknown), so s, g and e leave them out; secs = the casting time of
--- the k priced crafts in seconds (sec = seconds per craft, secFrom = where it came from).
+--   (vendor price of the food), worthKnown = false when a sell price was not loaded yet, old = whether old data was merged, own = whether own materials count }
+-- Money, all copper, the VENDOR view: s = material cost of the crafts whose result a vendor buys (purchased + own as chosen), g = the vendor value of the items
+-- those crafts made (recorded when made), e = what the average craft at that rank would have made, k = those crafts, u = crafts left out of it (a price was
+-- unknown), so s, g and e leave them out; secs = the casting time of the k crafts in seconds (sec = seconds per craft, secFrom = where it came from).
+-- The other sets (see "THE LEDGER" above) are in the item as sp, so, su (spent: purchased, own, old and unsplit), mk, mp, mo, mu, mq (the COST set), hk, hp, ho, hq,
+-- hg (the AH set) and ek, eu, eq (the old crafts the AH view values at today's price).
+local function AddMap(into, from, fields)
+    if type(from) ~= "table" then return end
+    for id, value in pairs(from) do
+        if fields then
+            if type(value) == "table" then
+                local t2 = into[id]
+                if type(t2) ~= "table" then t2 = {}; for _, f in ipairs(fields) do t2[f] = 0 end; into[id] = t2 end
+                for _, f in ipairs(fields) do t2[f] = t2[f] + Money(value[f]) end
+            end
+        elseif F.Number(value) then
+            into[id] = (into[id] or 0) + Money(value)
+        end
+    end
+end
+
 function L.Aggregate(scope, filterID, prof)
     prof = prof or "cooking"
     local root = L.Root(scope)
-    local out = { items = {}, ranks = {}, recipes = 0, worth = 0, worthKnown = true,
+    local old = F.db ~= nil and F.db.luckOld == true
+    local own = not (F.db ~= nil and F.db.luckOwn == false)
+    local out = { items = {}, ranks = {}, recipes = 0, worth = 0, worthKnown = true, old = old, own = own,
         total = { c = 0, x = 0, o = 0, expected = 0, variance = 0, s = 0, g = 0, e = 0, k = 0, u = 0, secs = 0 },
-        -- the items marked as sold at the auction house, added up on their own at today's AH prices (count = how many are marked,
-        -- unpriced = those Auctionator has no price for: their crafts count, their money does not)
+        -- the items marked as sold at the auction house, added up on their own at the AH prices of their crafts (count = how many are marked,
+        -- unpriced = those with no craft of known cost and AH price: their crafts count, their money does not)
         ahTotal = { c = 0, x = 0, o = 0, expected = 0, variance = 0, s = 0, g = 0, k = 0, u = 0, secs = 0, count = 0, unpriced = 0 } }
     if not root then return out end
     local C, total = F.Calc, out.total
     for id, entry in pairs(root) do
-        if type(entry) == "table" and type(entry.ranks) == "table" and (not filterID or id == filterID)
-            and (entry.prof or "cooking") == prof then
+        if type(entry) == "table" and (not filterID or id == filterID) and (entry.prof or "cooking") == prof then
             Migrate(entry)
+            local led = type(entry.ledger) == "table" and entry.ledger or {}
+            local sources = {}
+            if type(led.ranks) == "table" then sources[#sources + 1] = { ranks = led.ranks } end
+            if old and type(entry.ranks) == "table" then sources[#sources + 1] = { ranks = entry.ranks, old = true } end
             local item = { id = id, prof = prof, name = F.String(entry.name) and entry.name or ("Recipe " .. tostring(id)),
                 out = F.Integer(entry.out, 1, MAX) and entry.out or nil,
                 y = F.Integer(entry.y, 1, MAX) and entry.y or 1,
-                res = type(entry.res) == "table" and entry.res or nil,   -- disenchants: what came out, itemID -> quantity
-                c = 0, x = 0, o = 0, expected = 0, variance = 0, worth = 0, s = 0, g = 0, e = 0, k = 0, u = 0, ranks = {},
-                mats = type(entry.mats) == "table" and entry.mats or nil }   -- (what the crafts used: Bought lots, see AddMaterials)
+                c = 0, x = 0, o = 0, expected = 0, variance = 0, worth = 0, s = 0, g = 0, e = 0, k = 0, u = 0,
+                sp = 0, so = 0, su = 0, mk = 0, mp = 0, mo = 0, mu = 0, mq = 0, hk = 0, hp = 0, ho = 0, hq = 0, hg = 0, ek = 0, eu = 0, eq = 0, kt = 0, ht = 0, ekt = 0, ranks = {} }
+            -- seconds per craft now: only for the OLD data (it kept no times), whose crafts take the measured time as it is (an estimate); the ledger's crafts carry their own
+            item.sec, item.secFrom = F.CraftSeconds(id)
+            -- what the crafts used and what a disenchant gave: the ledger's, and the old ones when they are merged (copies: nothing saved is aliased)
+            local mats, res = {}, {}
+            AddMap(mats, led.mats, { "n", "c", "m" })
+            AddMap(res, led.res)
+            if old then AddMap(mats, entry.mats, { "n", "c", "m" }); AddMap(res, entry.res) end
+            item.mats = next(mats) ~= nil and mats or nil
+            item.res = next(res) ~= nil and res or nil   -- disenchants: what came out, itemID -> quantity
             local sell = item.out and F.ItemMeta(item.out).sell or nil
-            for rank, b in pairs(entry.ranks) do
-                if F.Integer(rank, 0, F.RANK_MAX) and type(b) == "table" then
-                    local c = F.Integer(b.c, 0, MAX) and b.c or 0
-                    local x = F.Integer(b.x, 0, MAX) and b.x or 0
-                    local o = F.Integer(b.o, 0, MAX) and b.o or 0
-                    if c + o > 0 then
-                        local p = C.Chance(rank)
-                        item.ranks[rank] = { c = c, x = x, o = o }
-                        item.c, item.x, item.o = item.c + c, item.x + x, item.o + o
-                        item.expected = item.expected + c * p
-                        item.variance = item.variance + c * p * (1 - p)
-                        local k = F.Integer(b.k, 0, MAX) and b.k or 0
-                        local u = F.Integer(b.u, 0, MAX) and b.u or 0
-                        item.k, item.u = item.k + k, item.u + u
-                        item.s, item.g, item.e = item.s + Money(b.s), item.g + Money(b.g), item.e + Money(b.e)
-                        if sell then item.worth = item.worth + (x - c * p) * sell else out.worthKnown = false end   -- an extra is one item
-                        local r = out.ranks[rank] or { c = 0, x = 0, o = 0 }
-                        r.c, r.x, r.o = r.c + c, r.x + x, r.o + o
-                        out.ranks[rank] = r
+            for _, source in ipairs(sources) do
+                for rank, raw in pairs(source.ranks) do
+                    if F.Integer(rank, 0, F.RANK_MAX) and type(raw) == "table" then
+                        local b = source.old and FromOld(entry, raw) or raw
+                        local c, x, o = Int(b.c), Int(b.x), Int(b.o)
+                        if c + o > 0 then
+                            local p = C.Chance(rank)
+                            local r = item.ranks[rank] or { c = 0, x = 0, o = 0 }
+                            r.c, r.x, r.o = r.c + c, r.x + x, r.o + o
+                            item.ranks[rank] = r
+                            item.c, item.x, item.o = item.c + c, item.x + x, item.o + o
+                            item.expected = item.expected + c * p
+                            item.variance = item.variance + c * p * (1 - p)
+                            item.k, item.u = item.k + Int(b.k), item.u + Int(b.u)
+                            item.sp, item.so, item.su = item.sp + Money(b.sp), item.so + Money(b.so), item.su + Money(b.su)
+                            item.g, item.e = item.g + Money(b.g), item.e + Money(b.e)
+                            item.mk, item.mp, item.mo = item.mk + Int(b.mk), item.mp + Money(b.mp), item.mo + Money(b.mo)
+                            item.mu, item.mq = item.mu + Money(b.mu), item.mq + Money(b.mq)
+                            item.hk, item.hp, item.ho = item.hk + Int(b.hk), item.hp + Money(b.hp), item.ho + Money(b.ho)
+                            item.hq, item.hg = item.hq + Money(b.hq), item.hg + Money(b.hg)
+                            item.ek, item.eu, item.eq = item.ek + Int(b.ek), item.eu + Money(b.eu), item.eq + Money(b.eq)
+                            -- the seconds of the crafts: kept per craft; a bucket that has none (the old data, or a ledger bucket from before they were kept) takes the measured time
+                            -- (a bucket with no kn / hn count, never touched since: its seconds are at least its crafts at the time per craft now)
+                            item.kt = item.kt + (b.kn ~= nil and Money(b.kt) or math.max(Money(b.kt), Int(b.k) * item.sec))
+                            item.ht = item.ht + (source.old and 0 or (b.hn ~= nil and Money(b.ht) or math.max(Money(b.ht), Int(b.hk) * item.sec)))
+                            item.ekt = item.ekt + (source.old and Int(b.ek) * item.sec or 0)
+                            if sell then item.worth = item.worth + (x - c * p) * sell else out.worthKnown = false end   -- an extra is one item
+                            local sum = out.ranks[rank] or { c = 0, x = 0, o = 0 }
+                            sum.c, sum.x, sum.o = sum.c + c, sum.x + x, sum.o + o
+                            out.ranks[rank] = sum
+                        end
                     end
                 end
             end
+            item.s = item.sp + item.su + (own and item.so or 0)   -- the vendor view's Spent
             if item.c + item.o > 0 then
                 local luck = C.LuckTotal(item.x, item.expected, item.variance)
                 item.z, item.sd = luck.z, luck.sd
@@ -513,7 +673,7 @@ function L.Aggregate(scope, filterID, prof)
                 out.recipes = out.recipes + 1
                 out.worth = out.worth + item.worth
                 -- An item the player sells at the auction house (L.ToggleAH) is not in the main total (the "Vendor" row): all of it, its crafts, extras and
-                -- luck as well as its money, moves to out.ahTotal below, which values it at AH prices.
+                -- luck as well as its money, moves to out.ahTotal below, which values it at the AH prices its crafts had when they were made.
                 item.ah = prof ~= "enchanting" and F.db ~= nil and type(F.db.luckAH) == "table" and F.db.luckAH[id] == true
                 if not item.ah then
                     for _, key in ipairs({ "c", "x", "o", "expected", "variance", "s", "g", "e", "k", "u" }) do
@@ -523,32 +683,30 @@ function L.Aggregate(scope, filterID, prof)
                 -- Casting time of the priced crafts (the ones the money figures cover): seconds per craft (the
                 -- measured cast, else the game's, else 3 s: Data.lua F.CraftSeconds) x those crafts, for the per-hour
                 -- profit. A recipe ID is its spell ID (FOR-0177). Buying and selling time are not counted.
-                item.sec, item.secFrom = F.CraftSeconds(id)
-                item.secs = item.k * item.sec
+                item.secs = item.kt
                 if not item.ah then total.secs = total.secs + item.secs end
                 if item.ah then
-                    -- Its money at the auction house is what the AH sales ledger of the same scope recorded for the units SOLD (Sales.Recorded):
-                    -- Gained = money received less deposits paid (m - d), never today's price. Spent = the materials of those units, at the average
-                    -- unit cost of this item's priced crafts (item.s over the units they made). Casting time = those units' share of the crafts.
-                    -- Crafts not sold (yet) are not counted. Nothing sold on record: no ahView (the cells say so).
+                    -- Its money at the auction house is a THEORETICAL one (the real sales and deposits are the AH sales tab's, Sales.lua), fixed at the time of each
+                    -- craft: Spent = what the materials of the crafts that had an AH price then really cost (purchased + own as chosen); Gained = the units
+                    -- those crafts made at that AH price, less the cut. Old crafts (when merged) are valued at today's price, as the old view did, and only
+                    -- while there is one. Crafts with a cost but no AH price then show Spent alone (the cells say "-" for the rest).
                     local at = out.ahTotal
                     for _, key in ipairs({ "c", "x", "o", "expected", "variance" }) do at[key] = at[key] + item[key] end
                     at.count = at.count + 1
-                    local names = {}
-                    if F.String(entry.name) then names[entry.name] = true end
-                    local made = item.out and F.ItemMeta(item.out).name or nil
-                    if F.String(made) then names[made] = true end
-                    local rec = F.Sales and F.Sales.Recorded(scope, item.out, names) or nil
-                    if rec then
-                        local perCraft = item.c > 0 and (item.y + item.x / item.c) or item.y   -- units one craft makes, extras included
-                        local spent, unpriced = 0, item.c
-                        if item.k > 0 and item.c > 0 then
-                            spent = math.floor(item.s / (item.k * perCraft) * rec.sold + 0.5)   -- the average cost of one unit, times the units sold
-                            unpriced = item.u
-                        end
-                        item.ahView = { s = spent, g = rec.net, k = rec.sold, u = unpriced, secs = rec.sold / perCraft * item.sec, sold = rec.sold,
-                            received = rec.m, deposits = rec.d, partial = rec.partial, recorded = true }
-                        at.s, at.g, at.k, at.u, at.secs = at.s + spent, at.g + rec.net, at.k + rec.sold, at.u + unpriced, at.secs + item.ahView.secs
+                    local price = item.out and F.AuctionPrice(item.out) or nil
+                    local priced = F.Number(price) and price > 0
+                    local k = item.hk + (priced and item.ek or 0)
+                    if k > 0 then
+                        local spent = item.hp + (own and item.ho or 0) + (priced and item.eu or 0)
+                        local units = item.hq + (priced and item.eq or 0)
+                        local gained = item.hg + (priced and math.floor(item.eq * price * (1 - F.AH_CUT) + 0.5) or 0)
+                        local secs = item.ht + (priced and item.ekt or 0)
+                        item.ahView = { s = spent, g = gained, k = k, u = math.max(0, item.c + item.o - k), secs = secs, units = units, priced = true }
+                        at.s, at.g, at.k, at.u, at.secs = at.s + spent, at.g + gained, at.k + k, at.u + item.ahView.u, at.secs + secs
+                    elseif item.mk > 0 then
+                        local secs = item.mk * item.sec
+                        item.ahView = { s = item.mp + item.mu + (own and item.mo or 0), k = item.mk, u = math.max(0, item.c + item.o - item.mk), secs = secs, units = item.mq, priced = false }
+                        at.unpriced = at.unpriced + 1
                     else
                         at.unpriced = at.unpriced + 1
                     end
@@ -689,7 +847,7 @@ local function DisenchantEntry(root, itemID)
     if name then entry.name = name elseif not entry.name then entry.name = "Item " .. itemID end
     entry.out, entry.y, entry.prof = itemID, 1, "enchanting"
     if type(entry.ranks) ~= "table" then entry.ranks = {} end
-    if type(entry.res) ~= "table" then entry.res = {} end
+    Led(entry)
     return entry
 end
 
@@ -738,16 +896,29 @@ end
 local function Count(p)
     p.counted = true
     L.de.counted = L.de.counted + 1
-    -- What the item cost is not known; its Auctionator price now (the lowest buyout last seen) stands for it. With no price the disenchant has no money figures.
-    -- (what the character really paid, when purchases of it were tracked, Bought.lua; else Auctionator's price)
-    local paid = F.Bought and F.Bought.Average(p.id)
-    local price = paid or F.AuctionPrice(p.id)
+    -- What the piece cost, as a ledger: the price of the oldest purchase of it still unused (Bought.lua lots, first in first out, as a craft's materials are:
+    -- the lot is used up with the piece), fixed in the bucket now and never changed by a later purchase or price. A piece with no lot (looted, or bought before
+    -- purchases were kept) stands at Auctionator's price now (the lowest buyout last seen), not at an average of other pieces. With no price the disenchant has
+    -- no money figures.
+    local price, paid
+    if F.Bought and F.Bought.Take then
+        local copper, taken = F.Bought.Take(p.id, 1)
+        if taken == 1 then price, paid = copper, true end
+    end
+    price = price or F.AuctionPrice(p.id)
     p.spent = price
+    p.spentPaid, p.spentOwn = paid and price or 0, (not paid) and price or 0   -- (the two parts, as a craft's cost: a purchase, or a piece at the market price)
     if not price then p.unpriced = true end
     for _, root in ipairs(DisenchantRoots()) do
-        local bucket = Bucket(DisenchantEntry(root, p.id), 0)
+        local bucket = Bucket(DisenchantEntry(root, p.id), 0, F.CraftSeconds(L.DE_BASE + p.id))
         bucket.c = bucket.c + 1
-        if price then bucket.k, bucket.s = bucket.k + 1, bucket.s + price else bucket.u = bucket.u + 1 end
+        if price then
+            bucket.k = bucket.k + 1
+            bucket.kt, bucket.kn = bucket.kt + F.CraftSeconds(L.DE_BASE + p.id), bucket.kn + 1
+            if paid then bucket.sp = bucket.sp + price else bucket.so = bucket.so + price end
+        else
+            bucket.u = bucket.u + 1
+        end
     end
 end
 
@@ -768,13 +939,14 @@ local function Attribute(p, id, quantity)
     for _, root in ipairs(DisenchantRoots()) do
         local entry = DisenchantEntry(root, p.id)
         local bucket = Bucket(entry, 0)
-        entry.res[id] = (F.Integer(entry.res[id], 0, MAX) and entry.res[id] or 0) + quantity
+        local res = Led(entry).res
+        res[id] = (F.Integer(res[id], 0, MAX) and res[id] or 0) + quantity
         if not p.unpriced then
             if value then
                 bucket.g = bucket.g + value
             else   -- a result with no price: this disenchant leaves the money figures, what it had added so far with it
                 bucket.k, bucket.u = math.max(0, bucket.k - 1), bucket.u + 1
-                bucket.s = math.max(0, bucket.s - (p.spent or 0))
+                bucket.sp, bucket.so = math.max(0, bucket.sp - (p.spentPaid or 0)), math.max(0, bucket.so - (p.spentOwn or 0))
                 bucket.g = math.max(0, bucket.g - (p.gained or 0))
             end
         end

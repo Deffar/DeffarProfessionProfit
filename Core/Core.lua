@@ -69,6 +69,15 @@ local function Initialize()
         if type(saved.sellAH) ~= "boolean" then saved.sellAH = false end   -- profit from selling at the auction house instead of to a vendor
         if type(saved.sellDE) ~= "boolean" then saved.sellDE = false end   -- profit from disenchanting the result (needs Enchanting)
         if saved.sellAH and saved.sellDE then saved.sellDE = false end    -- one basis at a time
+        if type(saved.hideTransmutes) ~= "boolean" then saved.hideTransmutes = false end   -- the gear window's "Hide transmutes" (Settings\Settings.lua)
+        for tier = 1, 3 do   -- its "Show T1 / T2 / T3 recipes" (Professions\Stations.lua)
+            if type(saved["showTier" .. tier]) ~= "boolean" then saved["showTier" .. tier] = true end
+        end
+        if type(saved.recipeTier) ~= "table" then saved.recipeTier = {} end   -- recipe ID -> camp tier 1-3, for every recipe a profession window listed
+        if type(saved.showTierColumn) ~= "boolean" then saved.showTierColumn = true end   -- the settings window's Display > Columns > Tier
+        if type(saved.settingsOpen) ~= "table" then saved.settingsOpen = {} end   -- the settings window's sections left open: title -> true
+        if type(saved.recipeNeeds) ~= "table" then saved.recipeNeeds = {} end   -- recipe ID -> the tier 2 / 3 station names it needs, for the Tier column tooltip
+        if type(saved.stationsSeen) ~= "table" then saved.stationsSeen = {} end   -- station name -> tier, 0 when the table does not know it
         if not F.Integer(saved.rankOverride, 0, F.RANK_MAX) then saved.rankOverride = nil end
         if not F.Integer(saved.odds, 50, 99) then saved.odds = DEFAULTS.odds end
         if not F.Integer(saved.margin, 0, 999) then saved.margin = DEFAULTS.margin end
@@ -263,7 +272,7 @@ end
 for _, event in ipairs({"ADDON_LOADED", "TRADE_SKILL_SHOW", "TRADE_SKILL_LIST_UPDATE", "NEW_RECIPE_LEARNED",
     "PLAYER_EQUIPMENT_CHANGED", "MERCHANT_SHOW", "MERCHANT_UPDATE", "GET_ITEM_INFO_RECEIVED", "TRAIT_CONFIG_UPDATED", "TRAIT_NODE_CHANGED",
     "CHAT_MSG_LOOT", "CHAT_MSG_TRADESKILLS", "AUCTION_HOUSE_SHOW", "AUCTION_HOUSE_PURCHASE_COMPLETED", "PLAYER_MONEY",
-    "AUCTION_HOUSE_SHOW_COMMODITY_WON_NOTIFICATION", "COMMODITY_SEARCH_RESULTS_UPDATED",
+    "AUCTION_HOUSE_SHOW_COMMODITY_WON_NOTIFICATION", "COMMODITY_SEARCH_RESULTS_UPDATED", "COMMODITY_PRICE_UPDATED",
     "MERCHANT_CLOSED", "BAG_UPDATE_DELAYED", "PLAYER_REGEN_DISABLED", "AUCTION_HOUSE_CLOSED",
     "AUCTION_HOUSE_AUCTION_CREATED", "AUCTION_MULTISELL_FAILURE", "MAIL_SHOW", "MAIL_INBOX_UPDATE", "MAIL_CLOSED"}) do
     local ok, registered = pcall(driver.RegisterEvent, driver, event)
@@ -306,7 +315,7 @@ driver:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4)
         return
     end
     if event == "AUCTION_HOUSE_SHOW" then
-        F.Bought.Snapshot(); F.HookAuctionator(); F.Bought.HookBids(); F.Sales.Hook(); F.Disenchant.ListenScans()
+        F.Bought.Snapshot(); F.HookAuctionator(); F.Bought.HookBids(); F.Bought.HookQuote(); F.Sales.Hook(); F.Disenchant.ListenScans()
         if F.Prices.TSMLoaded() then   -- the T buttons follow TSM's auction window, which shows a moment after the game's event
             Later("tsmwindow", 0.5, RefreshWindow)
             Later("tsmwindow2", 1.5, RefreshWindow)
@@ -325,6 +334,7 @@ driver:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4)
     end   -- (the Enchanting list is not rebuilt by itself: the Refresh button does it)
     if event == F.Bought.EVENT then OnAuctionPurchase(arg1, arg2); return end
     if event == "COMMODITY_SEARCH_RESULTS_UPDATED" then F.OnCommoditySearch(arg1); return end
+    if event == "COMMODITY_PRICE_UPDATED" then F.Bought.OnQuote(arg1, arg2); return end   -- (only traced, nothing uses it: Bought.lua "The quote trace")
     -- the vendor "+" button (Vendor.lua): open/closed state at once, the button itself a moment later
     if event == "MERCHANT_SHOW" then F.Vendor.OnMerchantShow()
     elseif event == "MERCHANT_CLOSED" then F.Vendor.OnMerchantClosed(); return
@@ -445,6 +455,12 @@ local function Status()
         (F.Vendor.noFrame and "no MerchantFrame found on this client" or "created the first time a vendor opens")) .. ".")
     F.Print(Count(F.db.vendorBuy) .. " vendor buy price(s) saved"
         .. (F.lastMerchantScan and (" (the last merchant visit saved " .. F.lastMerchantScan .. ")") or "") .. ".")
+    if F.Stations and F.Stations.Counts() ~= "" then
+        F.Print("Recipes read by camp tier (T1 = no station, or a basic one): " .. F.Stations.Counts() .. ".")
+    end
+    if F.Stations and F.Stations.Unknown() ~= "" then
+        F.Print("Camp stations not in the tier table (counted as T1): " .. F.Stations.Unknown() .. ".")
+    end
     local missing = {}
     for event in pairs(F.eventIssues) do missing[#missing + 1] = event end
     if #missing > 0 then
@@ -575,6 +591,8 @@ SlashCmdList.DEFFARPROFESSIONPROFIT = function(message)
         else
             F.Print("usage: /dpp tsmsource DBMinBuyout|DBMarket|AHDBMinBuyout|... (now " .. F.Prices.TSMSource() .. ")")
         end
+    elseif command == "quotetrace" then   -- prints what the client does around a commodity purchase (Bought.lua)
+        F.Bought.ToggleQuoteTrace()
     elseif command == "tsmfind" then   -- what the T button can see of TSM's windows
         F.Print("TSM loaded: " .. tostring(F.Prices.TSMLoaded()) .. ", its auction window open: " .. tostring(F.Prices.TSMAuctionVisible()) .. ".")
         F.Print("Browse search box (hint \"" .. F.Prices.TSM_BROWSE_HINT .. "\"): " .. (F.Prices.TSMBrowseBox() and "found" or "not found (not on Browse's search page?)")
@@ -669,6 +687,11 @@ SlashCmdList.DEFFARPROFESSIONPROFIT = function(message)
     elseif command == "minimap" then
         local on = F.Minimap.Toggle(argument == "on" and true or argument == "off" and false or nil)
         F.Print("the minimap button is now " .. (on and "shown." or "hidden.") .. (on and not F.Minimap.button and " (this client has no minimap to put it on.)" or ""))
+    elseif command == "tiers" then
+        -- /dpp tiers: reads every recipe the open profession window lists (known or not) with its requirements, saves the tiers, and says what was found
+        for _, line in ipairs(F.Stations.Report(F.Stations.Scan())) do F.Print(line) end
+        if F.Stations.Counts() ~= "" then F.Print("Saved: " .. F.Stations.Counts() .. ".") end
+        RefreshWindow()
     elseif command == "cooldowns" then
         F.Cooldowns.Debug()
     elseif command == "status" then

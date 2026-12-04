@@ -222,12 +222,74 @@ end
 
 D.SOON = 30 * 60   -- seconds left that earn the "ready in" message
 D.seen = {}
+
+-- The cooldowns of the OTHER characters (human request, 2026-12-04: "Taric Protector: [Mooncloth] is ready in 25m!" while playing another character).
+-- Each character saves when its running cooldowns end (F.db.cdAlts[character][entry] = { ends, result }) on the real clock (the server's time: GetTime
+-- is the PC's own and says nothing about another session), and whichever character is played says the 30-minute and the ready notices for the others,
+-- once each. A cooldown a character sees ready is dropped from its record (that character says it itself).
+local function WallNow()
+    if type(_G.GetServerTime) == "function" then return _G.GetServerTime() end
+    if type(_G.time) == "function" then return _G.time() end
+    return nil
+end
+
+-- Saves this character's record of one entry: its end while it cools, nothing once it is ready (e is nil: not learned or not held now).
+function D.Save(key, e)
+    local wall, me = WallNow(), F.CharKey and F.CharKey()
+    if not (F.db and wall and me) then return end
+    if type(F.db.cdAlts) ~= "table" then F.db.cdAlts = {} end
+    local mine = F.db.cdAlts[me]
+    if not (e and e.left > 0 and e.result) then
+        if type(mine) == "table" then
+            mine[key] = nil
+            if next(mine) == nil then F.db.cdAlts[me] = nil end
+        end
+        return
+    end
+    if type(mine) ~= "table" then mine = {}; F.db.cdAlts[me] = mine end
+    local ends = wall + e.left
+    local old = mine[key]
+    if type(old) == "table" and F.Number(old.ends) and math.abs(old.ends - ends) <= 60 then return end   -- (the same cooldown: its notices stay as they were)
+    mine[key] = { ends = ends, result = e.result }
+end
+
+-- "<Character>: [icon] [Item] is ready in 25m!" once when 30 minutes or less are left, "... is ready!" once when it is over, for each other character.
+function D.CheckOthers()
+    local wall, me = WallNow(), F.CharKey and F.CharKey()
+    if not (F.db and wall and type(F.db.cdAlts) == "table") then return end
+    local S = F.Style
+    for who, mine in pairs(F.db.cdAlts) do
+        if who ~= me then
+            if type(mine) ~= "table" or type(F.db.chars) ~= "table" or type(F.db.chars[who]) ~= "table" then
+                F.db.cdAlts[who] = nil
+            else
+                for key, rec in pairs(mine) do
+                    if type(rec) ~= "table" or not F.Number(rec.ends) then
+                        mine[key] = nil
+                    else
+                        local left = rec.ends - wall
+                        local head = S.Paint(S.GOLDCODE, who .. ": ") .. D.ItemText(rec.result)
+                        if left <= 0 then
+                            F.Print(head .. S.Paint(S.GREEN, " is ready!"))
+                            mine[key] = nil
+                        elseif left <= D.SOON and not rec.soon then
+                            rec.soon = true
+                            F.Print(head .. S.Paint(S.GREEN, " is ready in " .. D.Time(left) .. "!"))
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
 function D.Check()
     for prof in pairs(D.LIST) do
         local present = {}
         for _, e in ipairs(D.Entries(prof)) do
             local key = prof .. e.name
             present[key] = true
+            D.Save(key, e)
             if e.left > 0 and e.left <= D.SOON then
                 -- 30 minutes or less to go: "[item] is ready in 25m!", ONCE per cooldown, also across a /reload and a relog: the moment this cooldown
                 -- ends (GetTime's clock, which a reload keeps) is saved per character, and a cooldown with the same end (within a minute) is not said again.
@@ -242,9 +304,13 @@ function D.Check()
             end
         end
         for _, entry in ipairs(D.LIST[prof]) do
-            if not present[prof .. entry.name] then D.seen[prof .. entry.name] = nil end   -- (not learned or not held now)
+            if not present[prof .. entry.name] then
+                D.seen[prof .. entry.name] = nil   -- (not learned or not held now)
+                if not F.ProfessionKnown(prof) then D.Save(prof .. entry.name, nil) end   -- (a dropped profession: nothing to announce; a reading that is just not there yet keeps its record)
+            end
         end
     end
+    D.CheckOthers()
 end
 
 -- Starts the check: first after 10 s (the bags and the spell data are loaded by then), then every 10 s.
@@ -318,6 +384,12 @@ function D.Debug()
                     end
                 end
             end
+        end
+    end
+    local wall = WallNow()
+    for who, mine in pairs(F.db and type(F.db.cdAlts) == "table" and F.db.cdAlts or {}) do
+        for key, rec in pairs(type(mine) == "table" and mine or {}) do
+            if type(rec) == "table" and F.Number(rec.ends) and wall then F.Print("saved " .. who .. " " .. key .. ": " .. D.Time(rec.ends - wall) .. " left") end
         end
     end
     for _, e in ipairs(D.Entries(F.Tab())) do F.Print(F.Tab() .. " " .. e.name .. " reads " .. D.Time(e.left) .. " (" .. string.format("%.0f", e.left) .. " s)") end

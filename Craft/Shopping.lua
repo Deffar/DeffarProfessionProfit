@@ -303,10 +303,28 @@ local function EvaluatedAtLivePrices(ev, live)
     return copy
 end
 
+-- The finished item of the list (added to it so its price is looked at too, never to be bought): its buy window's quantity goes to 0 and stays 0
+-- (Auctionator may preselect a quantity again as the results arrive: checked a few more times, only ever set to 0). Human request 2026-12-01.
+local function ZeroQuantity(itemID, tries)
+    local box = BuyQuantityBox(itemID)
+    local shown = box and tonumber(box:GetText())
+    if shown and shown ~= 0 then box:SetNumber(0) end
+    if tries > 1 and type(C_Timer) == "table" and type(C_Timer.After) == "function" then
+        C_Timer.After(0.8, function()
+            local a = F.activeCaps[itemID]
+            if a and a.finished then ZeroQuantity(itemID, tries - 1) end
+        end)
+    end
+end
+
 local function EvaluateDepth(itemID)
     local active = F.Integer(itemID, 1, 2147483647) and F.activeCaps[itemID] or nil
     if not active then return end
     active.evals = (active.evals or 0) + 1   -- (/dpp depth)
+    if active.finished then
+        if F.db.autoQuantity ~= false then ZeroQuantity(itemID, 3) end
+        return
+    end
     local cap = active.cap
     local item = F.ItemLink(itemID, active.name)   -- (the material, as a link in every line below)
     local depth, why = F.CommodityDepth(itemID, cap, math.max(1, math.ceil((active.need or 1) * 0.1)))
@@ -390,9 +408,12 @@ local function EvaluateDepth(itemID)
             end
         end
     end
-    local key = target .. ":" .. cap .. ":" .. remaining .. ":" .. tostring(others < math.huge and others or "-")
+    -- everything asked for is bought: one state, however the limit or the other materials move afterwards (human report 2026-11-30: "already have the
+    -- 238" said twice for each material after buying). It still runs the quantity box below, but says its line once.
+    local done = remaining == 0
+    local key = done and "done" or (target .. ":" .. cap .. ":" .. remaining .. ":" .. tostring(others < math.huge and others or "-"))
     active.target, active.units, active.others, active.heldSeen = target, depth.units, others < math.huge and others or nil, held
-    if active.lastKey == key then return end
+    if active.lastKey == key and not done then return end
     active.lastKey = key
     local limit = F.Money(cap)
     -- lower the buy window's quantity box when it is open on this item and shows more than the target
@@ -421,7 +442,10 @@ local function EvaluateDepth(itemID)
     local change = (cap - active.cap) / active.cap
     local lowered = math.abs(change) >= 0.02 and (" (limit " .. (change > 0 and "raised" or "lowered") .. " to " .. limit .. (active.live and (" for today's price " .. F.Money(active.live)) or "") .. ")") or ""
     if remaining == 0 then
-        F.Print(string.format("%s: already have the %d%s.", item, active.need, set and "; quantity set to 0" or ""))
+        if not active.saidHave then
+            active.saidHave = true
+            F.Print(string.format("%s: already have the %d%s.", item, active.need, set and "; quantity set to 0" or ""))
+        end
     elseif depth.units == 0 and unmetCrafts then
         F.Print(string.format("%s: no price meets your odds for %d crafts (cheapest %s)%s.", item, unmetCrafts,
             depth.cheapest and F.Money(depth.cheapest) or "-", set and "; quantity set to 0" or ""))
@@ -565,6 +589,17 @@ function F.TSMSearch(row)
             shown[#shown + 1] = string.format("%s x%d%s", F.ItemLink(entry.id, entry.name), entry.need, entry.cap and (" <= " .. F.Money(entry.cap)) or "")
         end
     end
+    -- the finished item too, with no quantity and no limit: only to see what it sells for (never one of the materials to buy)
+    local out = row.recipe and row.recipe.out
+    local outName = F.Integer(out, 1, 2147483647) and F.ItemMeta(out).name or nil
+    local isMaterial = false
+    for _, entry in ipairs(list) do
+        if entry.id == out then isMaterial = true end
+    end
+    if #parts > 0 and outName and not isMaterial then
+        parts[#parts + 1] = outName .. "/exact"
+        shown[#shown + 1] = F.ItemLink(out, outName) .. " (price only)"
+    end
     if #parts > 0 then
         local function Typed()
             local ok, done, why = pcall(F.Prices.TSMTypeAndSearch, table.concat(parts, ";"))
@@ -673,6 +708,24 @@ function F.SendShoppingList(row)
         return 0
     end
 
+    -- The finished item goes last, with no quantity (Auctionator reads a 0 as none) and no price limit: the list then shows what it sells for now
+    -- next to what its materials cost, and its buy window opens on 0 (EvaluateDepth). Left out when it is itself one of the list's materials.
+    -- An earlier list's finished item is forgotten first, so it never zeroes the box of a material.
+    for id, a in pairs(F.activeCaps) do
+        if a.finished then F.activeCaps[id] = nil end
+    end
+    local materialTerms = #terms
+    local out = row.recipe and row.recipe.out
+    local outName = F.Integer(out, 1, 2147483647) and F.ItemMeta(out).name or nil
+    local isMaterial = false
+    for _, line in ipairs(row.ev.reagents) do
+        if line.id == out then isMaterial = true end
+    end
+    if outName and not isMaterial and not F.activeCaps[out] then
+        terms[#terms + 1] = SearchString(api, outName, 0, nil)
+        F.activeCaps[out] = { finished = true, name = outName, need = 0 }
+    end
+
     local listName = "Profession Profit - " .. row.name
     local auto = F.db.autoSearch ~= false
     if auto then                                  -- first, so the Shopping tab is listening when the list appears
@@ -711,5 +764,5 @@ function F.SendShoppingList(row)
     if #vendor > 0 then left[#left + 1] = "vendor " .. table.concat(vendor, ", ") end
     if unnamed > 0 then left[#left + 1] = unnamed .. " not loaded" end
     if #left > 0 then print("  Left out: " .. table.concat(left, "; ") .. ".") end
-    return #terms
+    return materialTerms
 end

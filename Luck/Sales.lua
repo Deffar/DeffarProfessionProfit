@@ -72,24 +72,32 @@ local function Clean(name)
     return (name:gsub("%s*%(%d+%)%s*$", ""))
 end
 
+-- A row is the OLD data (the fields p, a, d, s, m, e, r, cc, cu saved before the ledger, never written to again) plus `n`, the new events (the same fields p, a, d,
+-- s, m, e, r, and fp, fo, fu: the cost of the units sold, fixed when the sale was taken, see OnTake). The old part is shown only when the luck window's "Old data" box
+-- is ticked (F.db.luckOld); `Total` is what a rule that must see both (a unit that came back unsold and is listed again) reads.
+local function Num(value) return F.Number(value) and value or 0 end
+local function Total(entry, key) return Num(entry[key]) + Num(type(entry.n) == "table" and entry.n[key] or nil) end
+
 local function Add(name, id, fields)
     name = Clean(name)
     if not (F.String(name) and name ~= "") then return end
     for _, root in ipairs(Roots()) do
         local entry = root[name]
-        if type(entry) ~= "table" then entry = { p = 0, a = 0, d = 0, s = 0, m = 0, e = 0 }; root[name] = entry end
+        if type(entry) ~= "table" then entry = {}; root[name] = entry end
+        if type(entry.n) ~= "table" then entry.n = {} end
+        local new = entry.n
         if F.Integer(id, 1, MAX) then entry.id = id end
         for key, value in pairs(fields) do
             if key == "p" then
                 -- Units that came back unsold (cancel, expiry) and are put up again are one unit listed twice, not two units
                 --. They are counted
                 -- in r instead; the deposit and the auction still count in full, they were really paid.
-                local back = math.max(0, (F.Number(entry.e) and entry.e or 0) - (F.Number(entry.r) and entry.r or 0))
+                local back = math.max(0, Total(entry, "e") - Total(entry, "r"))
                 local again = math.min(value, back)
-                entry.r = (F.Number(entry.r) and entry.r or 0) + again
-                entry.p = (F.Number(entry.p) and entry.p or 0) + (value - again)
+                new.r = Num(new.r) + again
+                new.p = Num(new.p) + (value - again)
             else
-                entry[key] = (F.Number(entry[key]) and entry[key] or 0) + value
+                new[key] = Num(new[key]) + value
             end
         end
     end
@@ -157,8 +165,8 @@ function S.MarketValue(scope, name, id, units)
     local value = math.floor(price * units * (1 - F.AH_CUT))
     local root = S.Root(scope)
     local entry = root and root[Clean(name)]
-    if type(entry) == "table" and F.Number(entry.p) and entry.p > 0 and F.Number(entry.d) and entry.d > 0 then
-        value = value + math.floor(entry.d / entry.p * units)
+    if type(entry) == "table" and Total(entry, "p") > 0 and Total(entry, "d") > 0 then
+        value = value + math.floor(Total(entry, "d") / Total(entry, "p") * units)
     end
     return value, price
 end
@@ -170,8 +178,9 @@ function S.Adjust(scope, name, units, money)
     local entry = root and F.String(name) and root[name]
     if type(entry) ~= "table" then return false end
     if not (F.Integer(units, 1, 100000) and F.Number(money) and money >= 0) then return false end
-    entry.s = (F.Number(entry.s) and entry.s or 0) + units
-    entry.m = (F.Number(entry.m) and entry.m or 0) + math.floor(money + 0.5)
+    if type(entry.n) ~= "table" then entry.n = {} end
+    entry.n.s = Num(entry.n.s) + units   -- (a new event: its cost is not fixed, see Aggregate)
+    entry.n.m = Num(entry.n.m) + math.floor(money + 0.5)
     return true
 end
 
@@ -219,6 +228,7 @@ function S.OnPost(kind, location, duration, quantity)
 end
 
 local function Commit(post)
+    if post.deposit > 0 and F.Bought and F.Bought.IgnoreSpend then F.Bought.IgnoreSpend(post.deposit) end   -- (that gold left the purse for the deposit: not a purchase's)
     Add(post.name, post.id, { p = post.units, a = 1, d = post.deposit })
 end
 
@@ -324,7 +334,12 @@ function S.OnTake(index, what, slot)
         if invoiceType == "seller" and F.String(itemName) then
             local units = F.Integer(count, 1, MAX) and count or 1
             taken[key] = true
-            Add(itemName, IdFor(itemName), { s = units, m = money })
+            -- the crafting cost of these units is fixed NOW, from the oldest crafted units still unsold (Luck.lua TakeCrafted: first in first out), as two parts,
+            -- purchased and own (fp, fo) over the units that had a known cost (fu); later crafts and procs never rewrite it
+            local fields = { s = units, m = money }
+            local taken = F.Luck and F.Luck.TakeCrafted and F.Luck.TakeCrafted(IdFor(itemName), units) or nil
+            if taken and taken.units > 0 then fields.fp, fields.fo, fields.fu = taken.p, taken.o, taken.units end
+            Add(itemName, IdFor(itemName), fields)
             S.counts.sold = S.counts.sold + 1
             if F.LuckUI and F.LuckUI.IsShown() then F.LuckUI.Refresh() end
             return "sold"
@@ -365,58 +380,51 @@ function S.Aggregate(scope, keep, costOf)
         profit = 0, crafting = 0, nocost = 0 } }
     local root = S.Root(scope)
     if not root then return out end
+    local old = F.db ~= nil and F.db.luckOld == true      -- the rows saved before the ledger are merged in
+    local own = not (F.db ~= nil and F.db.luckOwn == false)
+    out.old, out.own = old, own
     local total = out.total
     for name, entry in pairs(root) do
         if type(entry) == "table" and F.String(name) and keep and not keep(name, F.Integer(entry.id, 1, MAX) and entry.id or nil) then
             out.hidden = out.hidden + 1
         elseif type(entry) == "table" and F.String(name) then
-            local function N(key) return F.Number(entry[key]) and entry[key] >= 0 and entry[key] or 0 end
-            if not F.Integer(entry.id, 1, MAX) then
-                local found = ResolveID(name)
-                if found then entry.id = found end   -- kept, so the icon is there next time without another search
+            local new = type(entry.n) == "table" and entry.n or {}
+            -- the figure as it is shown: the new events, plus the old ones when they are merged
+            local function N(key)
+                local value = (old and Num(entry[key]) or 0) + Num(new[key])
+                return value >= 0 and value or 0
             end
-            -- o: units that came back and are not up again; r: units put up again after coming back (not in c a second time)
-            local item = { id = name, name = name, prof = "auction", c = N("p"), a = N("a"), x = N("s"), o = math.max(0, N("e") - N("r")), r = N("r"),
-                d = N("d"), m = N("m"), out = F.Integer(entry.id, 1, MAX) and entry.id or nil }
-            item.net = item.m - item.d
-            item.unitCost = costOf and costOf(name, item.out) or nil
-            item.crafting = item.unitCost and math.floor(item.unitCost * item.x + 0.5) or 0   -- the materials of the units sold
-            item.profit = item.net - item.crafting
-            item.waiting = math.max(0, item.c - item.x - item.o)
-            item.partial = item.x + item.o > item.c   -- units posted before this addon was watching: their deposit is not on record
-            out.items[#out.items + 1] = item
-            out.recipes = out.recipes + 1
-            for _, key in ipairs({ "c", "a", "x", "o", "d", "m", "net", "waiting", "profit", "crafting" }) do total[key] = total[key] + item[key] end
-            if item.x > 0 and not item.unitCost then total.nocost = total.nocost + 1 end
-            if item.partial then total.partial = true end
+            if N("p") + N("a") + N("s") + N("m") + N("e") + N("d") > 0 then
+                if not F.Integer(entry.id, 1, MAX) then
+                    local found = ResolveID(name)
+                    if found then entry.id = found end   -- kept, so the icon is there next time without another search
+                end
+                -- o: units that came back and are not up again; r: units put up again after coming back (not in c a second time)
+                local item = { id = name, name = name, prof = "auction", c = N("p"), a = N("a"), x = N("s"), o = math.max(0, N("e") - N("r")), r = N("r"),
+                    d = N("d"), m = N("m"), out = F.Integer(entry.id, 1, MAX) and entry.id or nil }
+                item.net = item.m - item.d
+                -- the crafting cost of the units sold: fixed when each sale was taken (fp, fo over fu units, new events), the old fixed cost (cc over cu, merged only with the
+                -- old data) and, for the old data's other units, the live average (an estimate, only while the old data is merged). A unit with none is not costed.
+                local newUnits = math.min(Num(new.fu), item.x)
+                local oldUnits = old and math.min(Num(entry.cu), item.x - newUnits) or 0
+                local liveUnits = old and (item.x - newUnits - oldUnits) or 0
+                item.unitCost = costOf and costOf(name, item.out) or nil
+                local live = (liveUnits > 0 and item.unitCost) and math.floor(item.unitCost * liveUnits + 0.5) or 0
+                item.crafting = Num(new.fp) + (own and Num(new.fo) or 0) + (old and oldUnits > 0 and Num(entry.cc) or 0) + live
+                item.uncosted = item.x - newUnits - oldUnits - ((liveUnits > 0 and item.unitCost) and liveUnits or 0)   -- units sold with no cost at all
+                if newUnits + oldUnits > 0 and item.x > 0 then item.unitCost = item.crafting / item.x end   -- (shown as "units sold x cost each")
+                item.profit = item.net - item.crafting
+                item.waiting = math.max(0, item.c - item.x - item.o)
+                item.partial = item.x + item.o > item.c   -- units posted before this addon was watching: their deposit is not on record
+                out.items[#out.items + 1] = item
+                out.recipes = out.recipes + 1
+                for _, key in ipairs({ "c", "a", "x", "o", "d", "m", "net", "waiting", "profit", "crafting" }) do total[key] = total[key] + item[key] end
+                if item.uncosted > 0 then total.nocost = total.nocost + 1 end
+                if item.partial then total.partial = true end
+            end
         end
     end
     return out
-end
-
--- What the ledger of one scope really recorded for one item, for the luck window's Auction House row (Luck.lua Aggregate): the units sold,
--- the money received (m) and the deposits paid (d), pooled over every ledger row that is this item. A row is this item when its saved
--- item ID is `id`; a row with no saved ID is when its name is in `names` (a set). A row with another ID is never this item, whatever its name.
--- Returns nil when no unit of it sold. Net is m - d, as the AH sales tab's Profit counts it; it can be negative.
-function S.Recorded(scope, id, names)
-    local root = S.Root(scope)
-    if not root then return nil end
-    local sum = { sold = 0, m = 0, d = 0, partial = false }
-    for name, entry in pairs(root) do
-        if type(entry) == "table" and F.String(name) then
-            local eid = F.Integer(entry.id, 1, MAX) and entry.id or nil
-            local hit
-            if eid then hit = id ~= nil and eid == id else hit = type(names) == "table" and names[name] == true end
-            if hit then
-                local function N(key) return F.Number(entry[key]) and entry[key] >= 0 and entry[key] or 0 end
-                sum.sold, sum.m, sum.d = sum.sold + N("s"), sum.m + N("m"), sum.d + N("d")
-                if N("s") + math.max(0, N("e") - N("r")) > N("p") then sum.partial = true end   -- (as Aggregate's item.partial)
-            end
-        end
-    end
-    if sum.sold <= 0 then return nil end
-    sum.net = sum.m - sum.d
-    return sum
 end
 
 ---------------------------------------------------------------------------

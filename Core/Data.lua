@@ -2,7 +2,7 @@
 -- caches, the Master Chef rank read, and the list of rows the window shows. No frames (UI.lua) and
 -- no event registration (Core.lua). The arithmetic is in Calc.lua.
 local addonName, F = ...
-F.VERSION = "0.49.0"
+F.VERSION = "0.50.0"
 F.CALLER = addonName   -- Auctionator wants the calling addon's name as its first argument
 F.eventIssues = {}
 
@@ -180,17 +180,38 @@ local function SkillRank(line)
 end
 F.SkillRank = SkillRank
 
--- Whether this character has a profession.
--- Recipes saved from its window prove it; otherwise its skill line must have a rank. A profession whose skill cannot be
--- read is treated as learned: a tab is never hidden on a guess (the Engineering skill line 202 is still a HYPOTHESIS,
--- FOR-0189; opening the profession window once saves its recipes and shows the tab either way).
+-- The professions the game lists for this character right now: { lines = { [skill line] = true }, names = { [name] = true } }, nil when the client
+-- cannot say or lists none. GetProfessions() answers the slots (prof1, prof2, archaeology, fishing, cooking, first aid) and GetProfessionInfo(slot) the
+-- name (1st value) and skill line (7th): FOR-0216. A profession is matched by line or by name, so a skill line number that is only an assumption cannot hide it.
+local function ListedProfessions()
+    if type(_G.GetProfessions) ~= "function" or type(_G.GetProfessionInfo) ~= "function" then return nil end
+    local listed, any = { lines = {}, names = {} }, false
+    for index = 1, 6 do
+        local slot = select(index, _G.GetProfessions())
+        if slot then
+            local name, _, _, _, _, _, line = _G.GetProfessionInfo(slot)
+            if F.Integer(line, 1, 2147483647) then listed.lines[line] = true; any = true end
+            if F.String(name) then listed.names[name] = true; any = true end
+        end
+    end
+    return any and listed or nil
+end
+
+-- Whether this character has a profession NOW (one that was unlearned must not stay a tab, however many recipes of it are still saved).
+-- The game's own profession list answers first; a profession it does not list still counts with a skill rank above 0 (a list that leaves out
+-- Cooking or First Aid cannot hide them). Only a client with no list falls back to the saved recipes, then to the skill rank; a profession whose
+-- skill cannot be read at all is treated as learned (a tab is never hidden on a guess, FOR-0189).
 function F.ProfessionKnown(key)
     local def = F.PROFESSIONS[key]
     if not def then return false end
+    local rank = SkillRank(def.line)
+    local listed = ListedProfessions()
+    if listed then
+        return listed.lines[def.line] == true or listed.names[def.name] == true or (rank ~= nil and rank > 0)
+    end
     local char = F.Char()
     local store = char and char[def.store]
     if type(store) == "table" and next(store) ~= nil then return true end
-    local rank = SkillRank(def.line)
     if rank == nil then return true end
     return rank > 0
 end
@@ -472,12 +493,32 @@ function F.AuctionAge(id)
     return F.Prices.Age(id)
 end
 
--- What it costs to get one of an item: the cheaper of the Auctionator price and the vendor buy price
--- saved when a merchant was visited. Returns cost, source ("ah" or "vendor"), ah, vendor.
+-- What a vendor of this character's side asks for one unit of an item, on average (copper), from the generated MaterialVendorData.lua: the Wowhead prices of
+-- every seller without a stock limit, divided by the stack they are sold in, with no reputation or talent discount. nil when no such vendor sells it.
+function F.VendorEstimate(id)
+    local data = F.MATERIAL_VENDORS
+    local row = type(data) == "table" and type(data.avg) == "table" and data.avg[id]
+    if type(row) ~= "table" then return nil end
+    local faction = type(_G.UnitFactionGroup) == "function" and _G.UnitFactionGroup("player") or nil
+    if faction == "Alliance" then return row.A end
+    if faction == "Horde" then return row.H end
+    return row.A or row.H
+end
+
+-- What it costs to get one of an item: the vendor buy price saved when a merchant was visited, whenever a vendor sells it without a stock limit
+-- (human, 2026-11-30: an auction listing at 1c for an item a vendor sells must not move the craft cost); otherwise the Auctionator price, and for a
+-- limited-stock vendor item the cheaper of the two (the vendor runs out). Returns cost, source ("ah" or "vendor"), ah, vendor, estimated.
 function F.UnitCost(id)
     local ah = F.AuctionPrice(id)
     local saved = F.db and F.db.vendorBuy and F.db.vendorBuy[id]
     local vendor = (type(saved) == "table" and F.Number(saved.c) and saved.c > 0) and saved.c or nil
+    if vendor and saved.l ~= true then return vendor, "vendor", ah, vendor end
+    -- a vendor sells it without a limit but no price is saved yet (a fresh character): the average of the vendors' listed prices until one is visited, never
+    -- the AH price (human, 2026-11-30). The fifth value says the price is such an estimate.
+    if not vendor then
+        local estimate = F.VendorEstimate(id)
+        if estimate then return estimate, "vendor", ah, estimate, true end
+    end
     if ah and vendor then
         if ah <= vendor then return ah, "ah", ah, vendor end
         return vendor, "vendor", ah, vendor
@@ -702,6 +743,7 @@ function F.CacheRecipes()
     if not char then return nil, "character" end
     local ids = api.GetAllRecipeIDs()
     if not F.Table(ids) then return nil, "api" end
+    if F.Stations then F.Stations.Scan() end   -- the camp tier of every recipe the window lists, learned or not (db.recipeTier)
     local window = F.Has(api, "GetBaseProfessionInfo") and api.GetBaseProfessionInfo() or nil
     local profession = WindowProfession(window)   -- nil: the Cooking window, or any other (food only)
     local store = profession and char[F.PROFESSIONS[profession].store] or char.recipes
@@ -901,12 +943,16 @@ function F.RecordCast(id, seconds)
     return true
 end
 
--- Returns seconds, source ("measured", "game" or "default").
+-- Returns seconds, source ("fixed" for cooking, else "measured", "scaled", "game" or "default").
 local function Valid(seconds) return F.Number(seconds) and seconds >= MIN_CAST and seconds <= MAX_CAST end
 
 function F.CraftSeconds(id)
     local char = F.Char()
     local rod = F.RodWorn()
+    -- Cooking: every recipe is a 3 s cast, and Cookie's Stirring Rod makes it faster by a fixed ratio (human, 2026-12-04: no measuring, it only added noise to the per-hour
+    -- figures). The measured times are still kept (F.RecordCast), because they teach the rod's ratio.
+    local _, prof = F.FindRecipe(id)
+    if prof == "cooking" then return F.DEFAULT_CAST * (rod and F.RodRatio() or 1), "fixed" end
     local measured = char and (rod and char.castRod or char.cast)[id]
     if Valid(measured) then return measured, "measured" end
     -- timed only the other way: scaled by the rod's ratio ("scaled")
@@ -1113,8 +1159,8 @@ local function BuildRowsOf(prof)
         unitCost = function(id)
             local memo = costMemo[id]
             if memo == nil then
-                local cost, from = F.UnitCost(id)
-                memo = { cost, from }
+                local cost, from, _, _, estimated = F.UnitCost(id)
+                memo = { cost, from, estimated }
                 costMemo[id] = memo
             end
             return memo[1]
@@ -1161,6 +1207,10 @@ local function BuildRowsOf(prof)
                 if line.unit and not line.free and line.id then
                     env.unitCost(line.id)   -- (memoised: this only makes sure the source is noted)
                     local memo = costMemo[line.id]
+                    if memo and memo[3] and not ev.estimated then   -- (a vendor price still the vendors' listed average: no vendor visited for it yet)
+                        ev.estimated = true
+                        info.estimated = (info.estimated or 0) + 1
+                    end
                     if memo and memo[2] == "ah" then
                         local age = F.AuctionAge(line.id)
                         if age and (not oldest or age > oldest) then oldest = age end

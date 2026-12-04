@@ -48,6 +48,7 @@ local UNKNOWN_ICON = "Interface\\Icons\\INV_Misc_QuestionMark"
 local COLS = {
     { key = "level",  head = "Level",     sort = "level" },     -- the Enchanting tab only: the item's level
     { key = "stat",   head = "Stat",      sort = "stat" },      -- Cooking, when the Effect box names a stat: how much of it each food gives
+    { key = "tier",   head = "Tier",      sort = "tier" },      -- the camp tier of the stations the recipe needs: T1, T2, T3 (not on the Enchanting tab)
     { key = "mats",   head = "Materials", sort = "mats" },
     { key = "vendor", head = "Vendor",    sort = "vendor" },
     { key = "ah",     head = "AH",        sort = "ah", optional = true },
@@ -387,6 +388,7 @@ local function SortKey(row, key)
     if key == "odds" then return row.de and row.de.odds or nil end
     if key == "level" then return row.de and row.de.level or nil end
     if key == "stat" then return row.statAmount end
+    if key == "tier" then return F.Stations and F.Stations.Of(row.id) or 1 end
     if key == "rank" then
         if ev.needRank == nil then return nil end
         return ev.needRank == -1 and 99 or ev.needRank
@@ -400,7 +402,9 @@ local function Arrange(list)
     if key == "rank" and not state.proc then key = "profit" end   -- the rank column only exists where there is a rank
     if (key == "odds" or key == "level") and not state.de then key = "profit" end
     if key == "stat" and not state.effect then key = "profit" end   -- (no stat chosen: the column is not there)
-    if key == "hour" and state.de then key = "profit" end        -- and nothing is crafted on the Enchanting tab
+    if (key == "hour" or key == "tier") and state.de then key = "profit" end
+    if key == "tier" and db.showTierColumn == false then key = "profit" end   -- (the column is hidden in the settings)
+           -- and nothing is crafted on the Enchanting tab
     -- With a stat chosen and the list sorted by it, a Shift-click on another heading sorts the foods that tie on the stat (db.sort2)
     local key2 = (key == "stat" and state.effect and db.sort2 and db.sort2 ~= "stat") and db.sort2 or nil
     if key2 == "rank" and not state.proc then key2 = nil end
@@ -477,6 +481,10 @@ local function Cells(d, rank)
         local amount = d.statAmount
         cells.stat = amount and { tostring(amount), GREEN } or { "-", GREY }
     end
+    if F.Stations then   -- the camp tier of the recipe's stations (hover: what it is)
+        local tier = F.Stations.Of(d.id)
+        cells.tier = { "T" .. tier, TEXT }
+    end
     if d.de then cells.level = d.de.level and { tostring(math.floor(d.de.level)), GREY } or { "-", GREY } end
     if d.de and d.de.odds then
         local odds = d.de.odds
@@ -514,10 +522,12 @@ end
 -- The widest text in each column over every row (not just the page, so paging never changes the
 -- width), the heading included.
 -- How many one craft makes, for the count column: a whole number as it is (2), a varying yield as its
--- average (1.5). The standard text colour for every count.
+-- average (1.5). The standard text colour for every count. A craft that makes 10 or more (200 Thorium Shells) never shows more than one
+-- digit: the cell says 1 and the amount follows the name as "x200" (the third value; human, 2026-12-02).
 local function CountCell(ev)
     local made = ev.yield or 1
     local text = (made == math.floor(made)) and string.format("%d", made) or string.format("%.1f", made)
+    if made >= 10 then return { "1", TEXT, "x" .. text } end
     return { text, TEXT }
 end
 
@@ -528,7 +538,7 @@ local function ComputeWidths(list, rank)
         d.cells = Cells(d, rank)
         d.count = CountCell(d.ev)
         widths.count = math.max(widths.count, Measure(d.count[1]))
-        widths.name = math.max(widths.name, Measure(d.name or ""))
+        widths.name = math.max(widths.name, Measure((d.name or "") .. (d.count[3] and (" " .. d.count[3]) or "")))
         for key, cell in pairs(d.cells) do
             if widths[key] then widths[key] = math.max(widths[key], Measure(cell[1])) end
         end
@@ -550,7 +560,7 @@ local nameX = SIDE + 3 + ABTN + 4 + ICON + 3 + COUNT_MIN + 3   -- where the reci
 local function ActiveColumns()
     local list = {}
     for _, col in ipairs(COLS) do
-        if (not col.optional or (F.db and F.db.showAH == true and not state.de)) and (col.key ~= "rank" or state.proc) and (col.key ~= "odds" or state.de) and (col.key ~= "level" or state.de) and (col.key ~= "stat" or state.effect ~= nil) and not (state.de and col.key == "hour") then list[#list + 1] = col end
+        if (not col.optional or (F.db and F.db.showAH == true and not state.de)) and (col.key ~= "rank" or state.proc) and (col.key ~= "odds" or state.de) and (col.key ~= "level" or state.de) and (col.key ~= "stat" or state.effect ~= nil) and (col.key ~= "tier" or (not state.de and F.db and F.db.showTierColumn ~= false)) and not (state.de and col.key == "hour") then list[#list + 1] = col end
     end
     return list
 end
@@ -613,6 +623,16 @@ local function Layout(widths)
                 cell:Show()
             else
                 cell:Hide()
+            end
+            if col.key == "tier" then   -- the hover square over the Tier cell
+                row.tierHit:ClearAllPoints()
+                if active.tier then
+                    row.tierHit:SetPoint("LEFT", row, "LEFT", col.x - SIDE, 0)
+                    row.tierHit:SetSize(col.w, ROW_H)
+                    row.tierHit:Show()
+                else
+                    row.tierHit:Hide()
+                end
             end
             if col.key == "profit" then   -- the hover square over the Profit cell
                 row.profitHit:ClearAllPoints()
@@ -926,9 +946,9 @@ local function PaintDetail(d)
             if line.free then
                 cells.max, cells.now[1] = { "owned", GREY }, "free"
             elseif line.unit then
-                local _, source = F.UnitCost(line.id)
-                if line.de then source = "ah" end   -- (the gear piece is bought at the auction house)
-                cells.now[1] = F.Money(line.unit)
+                local _, source, _, _, estimated = F.UnitCost(line.id)
+                if line.de then source, estimated = "ah", nil end   -- (the gear piece is bought at the auction house)
+                cells.now[1] = (estimated and "~" or "") .. F.Money(line.unit)   -- (~: the vendors' listed average until one is visited)
                 local saved = F.db.vendorBuy and F.db.vendorBuy[line.id]
                 local vendorUnit = type(saved) == "table" and F.Number(saved.c) and saved.c or nil
                 if source == "ah" then
@@ -1185,7 +1205,7 @@ local function PaintRow(row, d)
     row.icon:SetTexture(d.item.icon or UNKNOWN_ICON)
     -- the row whose detail panel is open (shift-click) has its name in gold, the colour of the column sorted by
     local only = d.unknown and F.Catalog.OnlySide(d.recipe) or nil   -- (a recipe only the other side's vendor sells: said in the name)
-    SetText(row.name, d.name .. (only and (" " .. F.Style.RED .. "(" .. only .. " only)|r") or ""),
+    SetText(row.name, d.name .. (d.count[3] and (" " .. F.Style.Paint(F.Style.SAND, d.count[3])) or "") .. (only and (" " .. F.Style.RED .. "(" .. only .. " only)|r") or ""),
         (state.expanded ~= nil and state.expanded == d.id) and GOLD or (d.unknown and F.Style.RUST) or QUALITY[d.item.quality or 1] or TEXT)   -- (earthy red: not learned)
     SetText(row.count, d.count[1], d.count[2])
     for key, cell in pairs(d.cells) do
@@ -1514,6 +1534,8 @@ function U.Refresh()
             end
         else
             keep = not db.profitOnly or (row.ev.profit and row.ev.profit > 0)
+            if keep and db.hideTransmutes == true and F.Transmutes and F.Transmutes.Is(row) then keep = false end   -- the settings window's "Hide transmutes"
+            if keep and F.Stations and not F.Stations.Shown(row.id, db) then keep = false end   -- the settings window's "Show T1 / T2 / T3 recipes"
             if keep and effectKey then   -- Cooking's Effect dropdown: foods whose tooltip gives that buff (nil = the tooltip is not loaded yet: not shown until it is)
                 local has = F.Effects.Has(row.recipe and row.recipe.out, effectKey)
                 if has == nil then effectWaiting = effectWaiting + 1 end
@@ -1681,6 +1703,8 @@ function U.Refresh()
         .. (#shown ~= total and (" of " .. total) or ""))
     frame.prev:SetShown(Pages() > 1)
     frame.next:SetShown(Pages() > 1)
+    -- over half of the tab's recipes are costed from the vendors' listed average, not from a price a vendor showed: say what fixes it
+    frame.visitText:SetShown(not state.de and info.count > 0 and (info.estimated or 0) * 2 > info.count)
 
     frame.note:SetText(NoteText(info))
     local height = frame.note:GetStringHeight()
@@ -1704,7 +1728,7 @@ function U.RedoTips()
     for _, row in ipairs(rows) do
         local over = row.tipHover == true   -- (the pointer is on the item name or the Profit cell)
         if row:IsShown() and row.data then
-            if over then (row.tipKind == "profit" and ShowProfitTip or ShowTip)(row, true) end
+            if over then (row.tipKind == "profit" and ShowProfitTip or (row.tipKind == "tier" and U.ShowTierTip or ShowTip))(row, true) end
         elseif row.tipHover and type(GameTooltip) == "table" and F.Has(GameTooltip, "IsOwned") and GameTooltip:IsOwned(row) then
             row.tipHover = false
             GameTooltip:Hide()
@@ -1816,6 +1840,19 @@ function ShowProfitTip(row, refresh)
     ShowLines(row, tip, refresh)
 end
 
+-- Over the Tier cell, in the look of the other row tooltips (dpp-style.md): the gold title and ONE grey-label line, the actual requirement.
+function U.ShowTierTip(row, refresh)
+    local d = row.data
+    if not d or type(GameTooltip) ~= "table" then return end
+    local St = F.Style
+    local tier = F.Stations and F.Stations.Of(d.id) or 1
+    local tip = NewTip()
+    RememberTip(row, U.ShowTierTip)
+    St.Title(tip, "Tier " .. tier)
+    St.Line(tip, "Needs", F.Stations.Needs(d.id) or (F.Stations.Read(d.id) and "None" or "Not read yet"))
+    ShowLines(row, tip, refresh)
+end
+
 local function ShowShoppingTip(button)
     local row = button:GetParent()
     if type(GameTooltip) ~= "table" or not row.data then return end
@@ -1888,7 +1925,7 @@ local function SortBy(key)
             db.sort2Desc = not (db.sort2Desc ~= false)
         else
             db.sort2 = key
-            db.sort2Desc = not (key == "name" or key == "mats" or key == "rank")
+            db.sort2Desc = not (key == "name" or key == "mats" or key == "rank" or key == "tier")
         end
         state.page = 1
         U.Refresh()
@@ -1899,7 +1936,7 @@ local function SortBy(key)
         db.sortDesc = not (db.sortDesc ~= false)
     else
         db.sort = key
-        db.sortDesc = not (key == "name" or key == "mats" or key == "rank")
+        db.sortDesc = not (key == "name" or key == "mats" or key == "rank" or key == "tier")
     end
     state.page = 1
     U.Refresh()
@@ -2247,7 +2284,7 @@ local function Build()
 
     local handle = CreateFrame("Frame", nil, frame)
     handle:SetPoint("TOPLEFT", 34, 0)   -- (starts right of the Luck button: a handle over it would take its clicks)
-    handle:SetPoint("TOPRIGHT", -58, 0)   -- (left of the "?" and the X)
+    handle:SetPoint("TOPRIGHT", -86, 0)   -- (left of the "?", the gear and the X)
     handle:SetHeight(HANDLE_H)
     frame.handle = handle
     handle:EnableMouse(true)
@@ -2274,7 +2311,8 @@ local function Build()
     local close = MakeButton(frame, "X", 22, 18)
     close:SetPoint("TOPRIGHT", -8, -6)
     close:SetScript("OnClick", function() frame:Hide() end)
-    -- the golden "?" left of the X (RankUp.lua; it comes through U.W because Build is at Lua's limit of upvalues)
+    -- the gear left of the X (Settings\Settings.lua), then the golden "?" left of the gear (RankUp.lua; both come through U.W because Build is at Lua's limit of upvalues)
+    if F.Settings then F.Settings.Attach(frame, U.W.MakeButton, U.W.ShowTip) end
     if F.RankUp then F.RankUp.Attach(frame, U.W.MakeButton, U.W.NewTip, U.W.ShowLines) end
 
     frame.tabs = MakeTabStrip(frame, function(key) U.SelectTab(key) end)
@@ -2598,6 +2636,7 @@ local function Build()
         end
         row.nameHit = MakeHit("item", function(r) ShowTip(r) end)
         row.profitHit = MakeHit("profit", function(r) ShowProfitTip(r) end)
+        row.tierHit = MakeHit("tier", function(r) U.ShowTierTip(r) end)
 
         -- click: open the Cooking window and select this recipe; shift-click: open or close the
         -- detail panel under it
@@ -2774,6 +2813,10 @@ local function Build()
     frame.next:SetPoint("TOPLEFT", frame, "TOPLEFT", SIDE + 32, -(FOOT_Y + 8))
     frame.pageText = Text(frame, nil, GREY)
     frame.pageText:SetPoint("TOPLEFT", frame, "TOPLEFT", SIDE + 70, -(FOOT_Y + 11))
+    frame.visitText = Text(frame, nil, {1, 0.12, 0.12}, "RIGHT")   -- (brighter than RED: it is an instruction)
+    frame.visitText:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -SIDE, -(FOOT_Y + 11))
+    frame.visitText:SetText("Visit a vendor")
+    frame.visitText:Hide()
     -- opens the luck window (/dpp luck), at the right end of the page row
     -- Enchanting tab: rebuilds the list from Auctionator's prices (it otherwise holds still, only its numbers update)
     -- which addon the prices come from first, only when both TSM and Auctionator are loaded (one click switches; the other is the backup)
@@ -2848,6 +2891,14 @@ function U.NaturalWidth() return state.natural or MIN_WIDTH end
 function U.NaturalHeight() return state.contentH or 0 end
 function U.Frame() return frame end
 
+-- Whether a column (its key: "tier", "mats" ...) is in the table now.
+function U.ColumnShown(key)
+    for _, col in ipairs(ActiveColumns()) do
+        if col.key == key then return true end
+    end
+    return false
+end
+
 -- A column heading's button (the tests click it).
 function U.Heading(key) return headings[key] end
 
@@ -2921,7 +2972,7 @@ function U.Visible()
         if row and row:IsShown() and row.data then
             out[#out + 1] = { name = row.name:GetText(), count = row.count:GetText(), mats = row.cell.mats:GetText(), vendor = row.cell.vendor:GetText(),
                 profit = row.cell.profit:GetText(), hour = row.cell.hour:GetText(),
-                margin = row.cell.margin:GetText(), rank = row.cell.rank:GetText(), odds = row.cell.odds:GetText(), level = row.cell.level:GetText(), stat = row.cell.stat:GetText() }
+                margin = row.cell.margin:GetText(), rank = row.cell.rank:GetText(), odds = row.cell.odds:GetText(), level = row.cell.level:GetText(), stat = row.cell.stat:GetText(), tier = row.cell.tier:GetText() }
         end
     end
     return out

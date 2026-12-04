@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.50.0
+
+### Additions
+- **Settings window:** the gear button at the top right, with Recipes and Auction house options. Its sections fold open and closed, and the ones you leave open are remembered.
+- **Camp tiers:** a Tier column (T1, T2, T3) shows the camp station each recipe needs; hover it for what it needs. Switches in the settings hide the tiers you cannot use yet.
+- **Hide Transmutes:** a setting that leaves the Transmute recipes out of the Alchemy list.
+- **Vendor "+" chooser:** when two recipes use the same material you hold (like Stag Meat), a click opens a list so you choose which one to buy for.
+- **Cooldowns of your other characters:** chat tells you "Name: Mooncloth is ready in 25m!" and when it is ready, for Transmute, Mooncloth and the Salt Shaker, while you play another character.
+- **Luck window boxes:** "Old data" adds the figures from before this version (off by default), and "Count owned mats" counts the materials you did not buy in Spent.
+- **A and T searches** now include the finished item, so you see its price next to the materials.
+
+### Changes
+- **The luck window's money is a true record of what you spent.** Materials are charged at what you actually paid (first bought, first used), fixed when you craft. Vendor purchases are recorded too, whether you use the + button or buy by hand.
+- **Items ticked "sold at the AH":** Spent is what the materials really cost, and Gained is the AH price at the time you crafted. The real sales stay in the AH sales tab.
+- **AH sales:** a sale's crafting cost is fixed when you collect the sale, and a disenchant is charged what the piece cost.
+- **Cooking casts count as a fixed 3 seconds** (2.4 with Cookie's Stirring Rod), so gold per hour no longer jumps after every craft.
+- **Vendor "+"** plans for all your professions, not only the open tab.
+- **Count column** shows one digit: a yield of 10 or more shows 1, with "x10" after the name.
+
+### Fixed
+- A profession you unlearned no longer keeps its tab.
+- Vendor "+" no longer lists recipes you hold nothing for as missing materials (for example leather in your bank or mail).
+- Vendor "+" no longer plans two recipes on the same materials, and recipes that earn a fraction of a copper are no longer treated as earning nothing.
+- Spent in the luck window no longer goes up and down with every extra result.
+- No more repeated "already have" chat lines after buying from a shopping list.
+
 ## 0.49.0
 
 ### Additions

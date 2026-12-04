@@ -82,13 +82,23 @@ end
 -- The craft to make: { id, name, profit (copper per craft), crafts }, the one with the best profit per craft among the profession's
 -- saved recipes the bags allow at least one craft of and whose requirements are met; nil when there is none. The second value says whether
 -- any recipe could be made by the materials, the third lists those skipped for an unmet requirement ({ name, profit, needs }).
-local function Entry(row, crafts)
+-- `profit` is per craft and follows the click, never the panel's "Sell at AH" box (human, 2026-11-30: "it should never be adjusted by what's
+-- ticked in the addon, only what's held when clicking the +"): a plain click ranks by what a VENDOR pays for the result, Shift (`ah`) by the
+-- auction house price after its cut, each less what the materials cost now. nil when that view has no price or a material has none.
+local function Entry(row, crafts, ah)
     local ev = row.ev
-    return { id = row.id, name = row.name, recipe = row.recipe, profit = ev and ev.profit, crafts = crafts, out = row.recipe.out, expected = ev and ev.expected,
+    local entry = { id = row.id, name = row.name, recipe = row.recipe, crafts = crafts, out = row.recipe.out, expected = ev and ev.expected,
         factor = (ev and F.Number(ev.sellEach) and ev.sellEach > 0 and F.Number(ev.expected)) and ev.expected / ev.sellEach or nil }
+    if type(ev) == "table" and ev.complete == true and F.Number(ev.cost) then
+        -- what a craft brings in: the items it gives and the chance of one more (Master Chef), the same count C.Conflict uses
+        if F.Number(ev.yield) then entry.factor = ev.yield + (F.Number(ev.chance) and ev.chance or 0) end
+        local value = ah and C.AuctionValue(entry) or (not ah and C.VendorValue(entry)) or nil
+        entry.profit = value and value - ev.cost or nil
+    end
+    return entry
 end
 
-function C.Best(prof)
+function C.Best(prof, ah)
     local rows = F.BuildRows(prof)
     local best, any
     local skipped, makeable = {}, {}
@@ -97,21 +107,21 @@ function C.Best(prof)
         if crafts >= 1 then
             local needs, names = C.Unmet(row.id)
             if needs then
-                local entry = Entry(row, crafts)   -- (the same fields as a craft that can start: the tooltip lists it the same way)
+                local entry = Entry(row, crafts, ah)   -- (the same fields as a craft that can start: the tooltip lists it the same way)
                 entry.needs, entry.names = needs, names
                 skipped[#skipped + 1] = entry
             else
                 any = true
-                local profit = row.ev and row.ev.profit
-                if F.Number(profit) then
-                    local entry = Entry(row, crafts)
-                    makeable[#makeable + 1] = entry
-                    if not best or profit > best.profit then best = entry end
-                end
+                local entry = Entry(row, crafts, ah)
+                local profit = entry.profit
+                -- (a recipe whose materials are all priced but that has no price in this view is still listed, last: the tooltip says "No auction
+                -- house price."; one with a material unpriced is left out, as before)
+                if F.Number(profit) or (F.Table(row.ev) and row.ev.complete == true and F.Number(row.ev.cost)) then makeable[#makeable + 1] = entry end
+                if F.Number(profit) and (not best or profit > best.profit) then best = entry end
             end
         end
     end
-    table.sort(makeable, function(a, b) return a.profit > b.profit end)
+    table.sort(makeable, function(a, b) return (a.profit or -math.huge) > (b.profit or -math.huge) end)
     table.sort(skipped, function(a, b) return (a.profit or -math.huge) > (b.profit or -math.huge) end)
     return best, any == true, skipped, makeable
 end
@@ -192,8 +202,8 @@ function C.AuctionValue(entry)
 end
 
 -- What a click would do, as lines for the tooltip and the chat: { text, ok } where ok is whether a craft would start.
-function C.Plan(prof)
-    local best, any, skipped = C.Best(prof)
+function C.Plan(prof, ah)
+    local best, any, skipped = C.Best(prof, ah)
     local why = SkippedText(skipped, best)
     if not best then
         if #skipped > 0 and not any then return "You hold the materials, but a requirement is missing.", false, nil, why end
@@ -324,13 +334,15 @@ function C.Click()
     end
     -- two or more recipes that gain money share a material you cannot cover for both: the player chooses which one (C.Conflict), but only after the
     -- crafts that share nothing with them (human: "craft Hot Wolf Ribs first, then when the next step includes the shared meat, the list appears")
-    local group, free = C.Conflict(prof)
+    local shift = type(IsShiftKeyDown) == "function" and IsShiftKeyDown() == true
+    local group, free = C.Conflict(prof, shift)
     if group then
         if free then C.Start(free, C.Line(free)); return end
         C.ToggleChooser(group)
         return
     end
-    local text, ok, best = C.Plan(prof)
+    -- Shift ranks by the auction house price, a plain click by what a vendor pays (see Entry)
+    local text, ok, best = C.Plan(prof, shift)
     if not ok then F.Print(text); return end
     C.Start(best, text)
 end
@@ -343,7 +355,7 @@ end
 -- { entries = { { id, name, out, crafts, recipe, vendorProfit, ahProfit, value, total } most total first }, material = the shared item id }, or nil.
 -- Losers in both views never take part: when only one gains money there is nothing to choose. The second value is the best craft that shares no
 -- material with the group and earns something (the most profit per craft, requirements met), when there is one: it is made first.
-function C.Conflict(prof)
+function C.Conflict(prof, ah)
     local sold = F.db and type(F.db.vendorBuy) == "table" and F.db.vendorBuy or {}
     local entries = {}
     for _, row in ipairs(F.BuildRows(prof) or {}) do
@@ -422,7 +434,7 @@ function C.Conflict(prof)
     local inGroup = {}
     for _, member in ipairs(best.entries) do inGroup[member.id] = true end
     local free
-    local _, _, _, makeable = C.Best(prof)
+    local _, _, _, makeable = C.Best(prof, ah)
     for _, candidate in ipairs(makeable or {}) do   -- (most profit first)
         if not inGroup[candidate.id] and F.Number(candidate.profit) and candidate.profit > 0 then free = candidate; break end
     end
@@ -434,10 +446,11 @@ end
 -- and when the bags no longer hold a conflict.
 local ROW_H, ROW_GAP, PAD = 26, 2, 6
 
-local function Chooser()
-    if C.flyout then return C.flyout end
+local function Chooser(holder, anchor)
+    if holder.flyout then return holder.flyout end
     local W = F.UI.W
-    local flyout = CreateFrame("Frame", nil, C.button)
+    local flyout = CreateFrame("Frame", nil, anchor)
+    flyout.anchor = anchor
     -- the widths of the columns: measured once, from the widest text each can hold
     local measure = W.Text(flyout, nil, W.GOLD, "LEFT")
     local function Width(text)
@@ -453,10 +466,10 @@ local function Chooser()
     flyout.rows = {}
     flyout:EnableMouse(true)
     flyout:SetScript("OnUpdate", function(self)
-        if type(IsMouseButtonDown) == "function" and IsMouseButtonDown("LeftButton") and not (self:IsMouseOver() or (C.button and C.button:IsMouseOver())) then self:Hide() end
+        if type(IsMouseButtonDown) == "function" and IsMouseButtonDown("LeftButton") and not (self:IsMouseOver() or (self.anchor and self.anchor:IsMouseOver())) then self:Hide() end
     end)
     flyout:Hide()
-    C.flyout = flyout
+    holder.flyout = flyout
     return flyout
 end
 
@@ -502,15 +515,16 @@ local function Dim(flyout, lit)
     PaintBorders(flyout)
 end
 
-function C.HideChooser()
-    if C.flyout then C.flyout:Hide() end
+function C.HideChooser(flyout)
+    flyout = flyout or C.flyout
+    if flyout then flyout:Hide() end
 end
 
 -- What every row of the chooser says now: without Shift the vendor view ("Sells" and the gain per craft when a vendor buys the result), with Shift
 -- the auction house view ("AH" and the gain after its cut); "-" when that view has no price. The view label and the amount sit in the same columns
 -- on every row (the amount right-aligned in a width that holds the largest figure the game shows, 99g 99s 99c).
-function C.PaintChooser()
-    local flyout = C.flyout
+function C.PaintChooser(flyout)
+    flyout = flyout or C.flyout
     if not (flyout and flyout:IsShown()) then return end   -- (a real frame has IsShown(), not the stub's `shown` field)
     local S = F.Style
     local shift = type(IsShiftKeyDown) == "function" and IsShiftKeyDown() == true
@@ -532,8 +546,12 @@ function C.PaintChooser()
     PaintBorders(flyout)
 end
 
-function C.ToggleChooser(group)
-    local flyout = Chooser()
+-- `anchor`, `onPick` and `holder` are for another button's chooser (the vendor "+", Vendor.lua): the button the panel sits beside, what a click on a row
+-- does (it gets the row's entry; the panel is already hidden), and the table that keeps the panel (`holder.flyout`). By default the Create All button's.
+function C.ToggleChooser(group, anchor, onPick, holder)
+    holder, anchor = holder or C, anchor or C.button
+    local flyout = Chooser(holder, anchor)
+    flyout.onPick = onPick
     if flyout:IsShown() then flyout:Hide(); return end
     local S, W = F.Style, F.UI.W
     -- the name column is as wide as the longest "Name xN" and no wider: the least distance from the names to the columns on their right
@@ -574,6 +592,12 @@ function C.ToggleChooser(group)
                     F.Print("the chooser row has no recipe: close it and press + again.")
                     return
                 end
+                if flyout.onPick then   -- (another button's chooser: it does the rest)
+                    local pick = flyout.onPick
+                    flyout:Hide()
+                    pick(picked)
+                    return
+                end
                 -- (FOR-0214) ONE click again, tried the way Codex ranked first (2026-11-27 discussion): the craft is asked for BEFORE the panel is hidden (the earlier
                 -- version hid it first and the game blocked the call, "protected function"; the cause was never established, hiding the click's own
                 -- ancestor is one suspect). When the game still does not start it, the choice is kept and the player is told to click the +, the path
@@ -600,24 +624,24 @@ function C.ToggleChooser(group)
     for index = #group.entries + 1, #flyout.rows do flyout.rows[index]:Hide() end
     flyout:SetSize(flyout.rowW + PAD * 2, PAD * 2 + #group.entries * ROW_H + (#group.entries - 1) * ROW_GAP)
     flyout:ClearAllPoints()
-    flyout:SetPoint("LEFT", C.button, "RIGHT", 4, 0)
+    flyout:SetPoint("LEFT", anchor, "RIGHT", 4, 0)
     flyout:Show()
-    C.PaintChooser()
+    C.PaintChooser(flyout)
 end
 
 local function Tip(button)
     if type(GameTooltip) ~= "table" then return end
     local S = F.Style   -- the palette every Profession Profit tooltip uses (Style.lua), not colours of its own
     local prof = C.WindowProfession()
-    local best, any, skipped, makeable = C.Best(prof or "cooking")
     local shift = type(IsShiftKeyDown) == "function" and IsShiftKeyDown() == true
+    local best, any, skipped, makeable = C.Best(prof or "cooking", shift)
     GameTooltip:SetOwner(button, "ANCHOR_RIGHT")
     GameTooltip:ClearLines()
     S.StartRules()
     S.Title(GameTooltip, shift and "Create All (AH)" or "Create All")
     if C.chosen then S.Good(GameTooltip, "Chosen: " .. tostring(C.chosen.name) .. ". Click to craft it.") end
     local group, free
-    if prof then group, free = C.Conflict(prof) end
+    if prof then group, free = C.Conflict(prof, shift) end
     if group then
         local material = F.ItemMeta(group.material).name or "A material"
         S.Reason(GameTooltip, free and (free.name .. " first, then choose between the recipes that share " .. material .. ".") or (material .. " is shared: click to choose a recipe."))
@@ -631,7 +655,7 @@ local function Tip(button)
         --   back are listed the same way. Below them the dishes the meat could make if the supplies were there:
         --   Craft: [icon] Item xN
         --   Missing: [icon] Supply xY      (one line for each supply lacking)
-        local _, ok = C.Plan(prof)
+        local _, ok = C.Plan(prof, shift)
         local listed = (#makeable == 0 and not ok) and skipped or makeable
         local shortages = C.Shortages(prof)
         if #listed > 0 or #shortages > 0 then S.Rule(GameTooltip) end

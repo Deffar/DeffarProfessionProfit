@@ -8,7 +8,8 @@
 -- top up, not limits. Recipes limited by the same material (two recipes both using Tender Wolf Meat) count once,
 -- the larger need; recipes limited by different materials add up. What is bought is the shortfall, rounded up to
 -- the vendor's bundle size, within the stock, the gold held and the bag room (partial stacks, then free slots,
--- always leaving /dpp bags free slots, default 2). A plain click is for every recipe of the tab; Ctrl-click is for the recipe selected in the
+-- always leaving /dpp bags free slots, default 2). A plain click is for every saved recipe of every profession (2026-12-01: not the tab the window was
+-- left on; it follows what the bags hold); Ctrl-click is for the recipe selected in the
 -- open profession window alone (human, 2026-11-29: the plain click used to be limited to the selection).
 --
 -- Buying follows the pattern of the installed ExtendedVendorForever (Restock.lua:216-310): one BuyMerchantItem
@@ -100,6 +101,31 @@ local function BagReserve()
     return F.Integer(F.db and F.db.bagReserve, 0, 20) and F.db.bagReserve or 2
 end
 
+-- Every saved recipe of the character, whatever the profession (human, 2026-12-01: holding Tender Crab Meat and Murloc Eyes at a vendor, the click
+-- said "Barbaric Belt needs Heavy Leather": it had planned for the tab the Profession Profit window was last left on, not for what is held).
+-- The plan follows the bags, so every profession's recipes are planned together; a material held for none of them buys nothing.
+local function AllRecipes(char)
+    local pool = {}
+    for _, key in ipairs(F.TABS) do
+        for id, recipe in pairs(F.RecipesOf(char, key) or {}) do pool[id] = recipe end
+    end
+    return pool
+end
+
+-- The rows (prices worked out) of every profession the character has saved recipes for, each recipe once.
+local function AllRows(char)
+    local rows, seen = {}, {}
+    for _, key in ipairs(F.TABS) do
+        local saved = F.RecipesOf(char, key)
+        if type(saved) == "table" and next(saved) ~= nil then
+            for _, row in ipairs(F.BuildRows(key) or {}) do
+                if not seen[row.id] then seen[row.id] = true; rows[#rows + 1] = row end
+            end
+        end
+    end
+    return rows
+end
+
 -- A material is a SUPPLY (something to top up to match the rest) when this vendor sells it or any vendor does (a vendor price has been saved
 -- for it); the others (auction house materials such as the clams or the meat) set how many crafts there are to buy supplies for. Otherwise Hot
 -- Spices bought at another vendor would block buying milk here just because none are held yet.
@@ -110,6 +136,94 @@ local function SupplyTest(offers)
         end
         return false
     end
+end
+
+-- The crafts the bags allow of a recipe and the held material that limits them (the first id of the one that allows the fewest): vendor supplies are not
+-- limits, they are what is topped up. nil when every material is a supply.
+local function LimitOf(recipe, IsSupply, ctx)
+    local flat, via = F.Flatten(recipe, ctx)
+    local crafts, limiting
+    for _, reagent in ipairs(#via > 0 and flat or recipe.r) do
+        if not IsSupply(reagent.ids) then
+            local made = math.floor(Held(reagent.ids or {}) / (tonumber(reagent.qty) or 1))
+            if not crafts or made < crafts then crafts, limiting = made, (reagent.ids or {})[1] end
+        end
+    end
+    return crafts, limiting
+end
+
+-- What a craft earns per craft: sold to a vendor (nil when no vendor buys the result), and sold at the auction house after its cut (nil without a price).
+-- Both less what the materials cost now, whatever the panel's "Sell at AH" box says.
+local function VendorProfit(row)
+    local ev = row.ev
+    local each = F.Number(row.item and row.item.sell) and row.item.sell or 0
+    if each <= 0 then return nil end
+    local yield = F.Number(ev.yield) and ev.yield > 0 and ev.yield or 1
+    local chance = F.Number(ev.chance) and ev.chance or 0
+    return each * yield + each * chance - ev.cost   -- (not floored: a craft that earns half a copper on average still earns)
+end
+
+local function AHProfit(row)
+    local ev = row.ev
+    if not F.Number(row.ahValue) then return nil end
+    local yield = F.Number(ev.yield) and ev.yield > 0 and ev.yield or 1
+    local chance = F.Number(ev.chance) and ev.chance or 0
+    return (row.ahValue + row.ahValue / yield * chance) * (1 - F.AH_CUT) - ev.cost
+end
+
+-- Recipes that compete for the same held material and want something this vendor sells (human request, 2026-12-03: Lean Venison against Savory Stag
+-- Sliders, both made from the Stag Meat held, one wants Mild Spices and the other Hot Spice, and the plan always bought the one that earns most):
+-- a recipe is a candidate when it uses something sold here, the bags allow a craft of it, every material is priced and it earns something in at least
+-- one view (to a vendor, or at the auction house). Candidates limited by the same material compete. Returns the group with the most to earn,
+-- { entries = { { id, name, out, crafts, recipe, vendorProfit, ahProfit, total } most total first, at most 8 }, material = the shared item id }, or nil
+-- when nothing competes or choosing would buy nothing. The entries are shaped for the Create All chooser (Craft.lua ToggleChooser).
+function V.Conflict()
+    local offers = V.Offers()
+    local char = F.Char()
+    if not (offers and char) then return nil end
+    local IsSupply = SupplyTest(offers)
+    local ctx = F.CraftContext()
+    local groups = {}
+    for _, row in ipairs(AllRows(char)) do
+        local recipe, ev = row.recipe, row.ev
+        if not row.unknown and F.Table(recipe) and F.Table(recipe.r) and F.Table(ev) and ev.complete == true and F.Number(ev.cost) then
+            local uses = false
+            local flat, via = F.Flatten(recipe, ctx)
+            for _, reagent in ipairs(#via > 0 and flat or recipe.r) do
+                for _, id in ipairs(reagent.ids or {}) do if offers[id] then uses = true end end
+            end
+            local crafts, limiting = LimitOf(recipe, IsSupply, ctx)
+            if uses and crafts and crafts > 0 and limiting then
+                local vendor, auction = VendorProfit(row), AHProfit(row)
+                local top = math.max(vendor or -math.huge, auction or -math.huge)
+                if top > 0 then
+                    local group = groups[limiting]
+                    if not group then group = { entries = {}, material = limiting }; groups[limiting] = group end
+                    group.entries[#group.entries + 1] = { id = row.id, name = row.name or "?", out = recipe.out, crafts = crafts, recipe = recipe,
+                        vendorProfit = vendor, ahProfit = auction, total = top * crafts }
+                end
+            end
+        end
+    end
+    local best
+    for _, group in pairs(groups) do
+        if #group.entries >= 2 then
+            table.sort(group.entries, function(a, b)
+                if a.total ~= b.total then return a.total > b.total end
+                return a.id < b.id
+            end)
+            while #group.entries > 8 do table.remove(group.entries) end
+            -- choosing a recipe must buy something: one whose supplies are all held already is no choice
+            local useful = {}
+            for _, entry in ipairs(group.entries) do
+                local plan = V.Plan(false, false, entry.id)
+                if plan and #plan.rows > 0 then useful[#useful + 1] = entry end
+            end
+            group.entries = useful
+            if #useful >= 2 and (not best or useful[1].total > best.entries[1].total) then best = group end
+        end
+    end
+    return best
 end
 
 -- Shift-click (human request, 2026-11-27): the "AH" plan. The normal plan (what the held materials allow), but only for the crafts that earn
@@ -128,7 +242,7 @@ local function AHRecipes(offers, isSupply, notes)
     local byLimit = {}   -- limiting material id -> the best candidate so far: { id, recipe, profit, total, crafts }
     local ctx = F.CraftContext()
     local function Note(text) if notes then notes[#notes + 1] = text end end
-    for _, row in ipairs(F.BuildRows(F.Tab()) or {}) do
+    for _, row in ipairs(AllRows(F.Char())) do
         local ev = row.ev
         if not row.unknown and F.Table(ev) and F.Table(row.recipe) then
             local flat, via = F.Flatten(row.recipe, ctx)
@@ -151,7 +265,7 @@ local function AHRecipes(offers, isSupply, notes)
                     -- what a craft sells for at the auction house: the yield, plus the chance of one more item (Master Chef), less the auction house's cut
                     local yield = F.Number(ev.yield) and ev.yield > 0 and ev.yield or 1
                     local chance = F.Number(ev.chance) and ev.chance or 0
-                    local profit = math.floor((row.ahValue + row.ahValue / yield * chance) * (1 - F.AH_CUT)) - ev.cost
+                    local profit = (row.ahValue + row.ahValue / yield * chance) * (1 - F.AH_CUT) - ev.cost
                     if profit <= 0 then
                         Note(name .. ": earns " .. F.Money(profit) .. " per craft at the AH.")
                     elseif not (crafts and crafts > 0 and limiting) then
@@ -192,7 +306,8 @@ end
 -- The shortfalls this vendor can fill: { rows = { { id, name, index, bundle, price, have, target, buy, cost,
 -- for = { recipe names } } }, cost = total copper, short = true when the gold held cut something }, or nil
 -- and why ("api", "nochar").
-function V.Plan(ahMode, selectedOnly)
+function V.Plan(ahMode, selectedOnly, prefer)
+    if prefer then ahMode, selectedOnly = false, false end   -- (a recipe chosen from the chooser: the plan is for it, whatever the modifier keys)
     local offers = V.Offers()
     if not offers then return nil, "api" end
     local char = F.Char()
@@ -202,7 +317,7 @@ function V.Plan(ahMode, selectedOnly)
     -- recipe (cooking or engineering) selected in the open profession window, for that recipe alone; with none selected there is nothing to plan
     -- (`needSelection`).
     local selected = selectedOnly and F.SelectedRecipeID and F.SelectedRecipeID() or nil
-    local pool = F.RecipesOf(char, F.Tab()) or {}   -- (the Enchanting tab has no recipes)
+    local pool = AllRecipes(char)   -- (every profession's saved recipes: the plan follows the bags, not the window's tab; Enchanting has none)
     local needSelection = false
     if selected then
         local chosen = F.FindRecipe(selected)
@@ -223,26 +338,146 @@ function V.Plan(ahMode, selectedOnly)
     local blocked = {}   -- recipes that use something sold here but have none of a limiting material: { recipe, material }
     local covered = {}   -- recipes that use something sold here and have materials for { crafts } crafts
     local unsized = {}   -- recipes that use something sold here but whose materials are all vendor items
+    local unheld = 0     -- recipes that use something sold here with none of their materials in the bags (not listed)
     local craftCtx = F.CraftContext()
+    -- A chosen recipe (the chooser, V.Conflict) takes its held material to itself: every other recipe limited by the same material leaves the plan, the
+    -- recipes limited by other materials are planned as usual.
+    local chosen = prefer and F.FindRecipe(prefer) or nil
+    if chosen then
+        local _, chosenLimit = LimitOf(chosen, IsSupply, craftCtx)
+        if chosenLimit then
+            for id, recipe in pairs(pool) do
+                if type(recipe) == "table" and type(recipe.r) == "table" then
+                    local _, limit = LimitOf(recipe, IsSupply, craftCtx)
+                    if limit == chosenLimit then pool[id] = nil end
+                end
+            end
+            pool[prefer] = chosen
+        end
+    end
+    -- Recipes that use the same held material (two dishes from Raptor Eggs) compete for it: the egg is made into one of them. With the whole tab
+    -- planned, supplies are bought only for the one that earns most from the material held (crafts x profit per craft, as the panel shows it);
+    -- the others give way, so a vendor is never emptied for a dish that loses money while a better one uses the same egg (human report
+    -- 2026-11-30: Tasty Raptor Bites, -93%, was bought for instead of Curiously Tasty Omelet). A recipe with no profit worked out is kept.
+    local beaten = {}   -- [recipe id] = true: leaves the plan for a better recipe of the same material
+    if not selected and not ahMode then
+        local best, entries = {}, {}   -- best[limiting material] = the highest total; entries = { id, limiting, total }
+        for _, row in ipairs(AllRows(char)) do
+            local recipe = pool[row.id]
+            -- the gold a craft sells for to a VENDOR less what its materials cost, whatever the panel's "Sell at AH" box says (the AH plan
+            -- below it ranks by the auction house price instead; the two are never mixed): 10c and 1.5s results of the same egg stay apart
+            local ev, profit = row.ev, nil
+            if F.Table(ev) and ev.complete == true and F.Number(ev.cost) then
+                local yield = F.Number(ev.yield) and ev.yield > 0 and ev.yield or 1
+                local chance = F.Number(ev.chance) and ev.chance or 0
+                local each = F.Number(row.item and row.item.sell) and row.item.sell or 0   -- (a result no vendor buys earns 0)
+                profit = each * yield + each * chance - ev.cost
+            end
+            if not row.unknown and type(recipe) == "table" and type(recipe.r) == "table" and F.Number(profit) then
+                local flat, via = F.Flatten(recipe, craftCtx)
+                local crafts, limiting
+                for _, reagent in ipairs(#via > 0 and flat or recipe.r) do
+                    if not IsSupply(reagent.ids) then
+                        local made = math.floor(Held(reagent.ids or {}) / (tonumber(reagent.qty) or 1))
+                        if not crafts or made < crafts then crafts, limiting = made, (reagent.ids or {})[1] end
+                    end
+                end
+                if crafts and crafts > 0 and limiting then
+                    local total = crafts * profit
+                    entries[#entries + 1] = { id = row.id, limiting = limiting, total = total }
+                    if best[limiting] == nil or total > best[limiting] then best[limiting] = total end
+                end
+            end
+        end
+        for _, entry in ipairs(entries) do
+            if entry.total < best[entry.limiting] then beaten[entry.id] = true end
+        end
+    end
+    -- A held material is used ONCE: two recipes that share two held materials (2 X + 1 Y and 1 X + 2 Y, with 10 of each held) are not both planned for 5
+    -- crafts, which would need 15 of each (Codex audit 2026-12-04). The recipes are planned best first (the chosen one first; then the most to earn
+    -- from what is held, in the mode of the plan), and each takes the held materials it needs before the next is sized: what is left is what the
+    -- next one can use. A recipe whose materials were taken by a better one is left out quietly (it is not "missing" anything). Recipes limited by the
+    -- SAME material are alternatives, as before (the larger need counts once): they share a group, a group's use of an item is the largest of its recipes',
+    -- and only the OTHER groups' use is taken off what a recipe may count on.
+    local rowOf = {}
+    for _, row in ipairs(AllRows(char)) do rowOf[row.id] = row end
+    local function Worth(recipeID)
+        local row = rowOf[recipeID]
+        if not (row and F.Table(row.ev) and row.ev.complete == true and F.Number(row.ev.cost)) then return nil end
+        if ahMode then return AHProfit(row) end
+        return VendorProfit(row)
+    end
+    local order, priority = {}, {}
+    local groupOf = {}   -- recipe id -> the material that limits it from the bags as they are (its group)
     for recipeID, recipe in pairs(pool) do
-        if type(recipe) == "table" and type(recipe.r) == "table" and (not selected or recipeID == selected) then
+        if type(recipe) == "table" and type(recipe.r) == "table" then
+            local flatNow, viaNow = F.Flatten(recipe, craftCtx)
+            local free
+            for _, reagent in ipairs(#viaNow > 0 and flatNow or recipe.r) do
+                if not IsSupply(reagent.ids) then
+                    local made = math.floor(Held(reagent.ids or {}) / (tonumber(reagent.qty) or 1))
+                    if not free or made < free then free, groupOf[recipeID] = made, (reagent.ids or {})[1] end
+                end
+            end
+            local worth = Worth(recipeID)
+            priority[recipeID] = recipeID == prefer and math.huge or (worth and (free or 0) * worth or -math.huge)
+            order[#order + 1] = recipeID
+        end
+    end
+    table.sort(order, function(a, b)
+        if priority[a] ~= priority[b] then return priority[a] > priority[b] end
+        return a < b
+    end)
+    local groupUse = {}   -- group -> { item id -> the most units a recipe of the group takes of it }
+    local function Others(id, group)   -- units of an item the other groups have taken
+        local sum = 0
+        for key, use in pairs(groupUse) do if key ~= group then sum = sum + (use[id] or 0) end end
+        return sum
+    end
+    local function HeldLeft(ids, group)
+        local total = 0
+        for _, id in ipairs(ids) do total = total + math.max(0, F.Owned(id) - Others(id, group)) end
+        return total
+    end
+    local function Reserve(ids, units, group)
+        local use = groupUse[group]
+        if not use then use = {}; groupUse[group] = use end
+        for _, id in ipairs(ids) do
+            if units <= 0 then return end
+            local n = math.min(math.max(0, F.Owned(id) - Others(id, group)), units)
+            use[id] = math.max(use[id] or 0, n)
+            units = units - n
+        end
+    end
+    for _, recipeID in ipairs(order) do
+        local recipe = pool[recipeID]
+        if type(recipe) == "table" and type(recipe.r) == "table" and (not selected or recipeID == selected) and not beaten[recipeID] then
             -- what must really be bought: a material the player makes cheaper than buying it is replaced by its own materials
             local flat, via = F.Flatten(recipe, craftCtx)
             local reagents = #via > 0 and flat or recipe.r
-            local crafts, limiting
+            local crafts, limiting, heldAny, freeCrafts
             for _, reagent in ipairs(reagents) do
                 if not IsSupply(reagent.ids) then
-                    local made = math.floor(Held(reagent.ids or {}) / (tonumber(reagent.qty) or 1))
+                    local held = Held(reagent.ids or {})
+                    if held > 0 then heldAny = true end
+                    local qty = tonumber(reagent.qty) or 1
+                    local made = math.floor(HeldLeft(reagent.ids or {}, groupOf[recipeID]) / qty)
                     if not crafts or made < crafts then crafts, limiting = made, (reagent.ids or {})[1] end
+                    local madeFree = math.floor(held / qty)
+                    if not freeCrafts or madeFree < freeCrafts then freeCrafts = madeFree end
                 end
             end
+            local taken = crafts == 0 and (freeCrafts or 0) > 0   -- (the materials went to a recipe planned before)
             local usesHere = false
             for _, reagent in ipairs(reagents) do
                 for _, id in ipairs(reagent.ids or {}) do if offers[id] then usesHere = true end end
             end
-            if usesHere then
+            if usesHere and not taken then
                 if crafts == 0 and limiting then
-                    blocked[#blocked + 1] = { recipe = recipe.name, material = F.ItemMeta(limiting).name or ("item " .. limiting) }
+                    -- only a recipe the bags hold part of is named as missing a material (human, 2026-12-03: leather in the bank or the mail is not in
+                    -- the bags, and a list of every recipe it would make is noise): one with none of its materials in the bags is left out
+                    if heldAny then blocked[#blocked + 1] = { recipe = recipe.name, material = F.ItemMeta(limiting).name or ("item " .. limiting) }
+                    else unheld = unheld + 1 end
                 elseif crafts and crafts > 0 then
                     covered[#covered + 1] = { recipe = recipe.name, crafts = crafts }
                 elseif not crafts then
@@ -250,6 +485,9 @@ function V.Plan(ahMode, selectedOnly)
                 end
             end
             if crafts and crafts > 0 and limiting then
+                for _, reagent in ipairs(reagents) do
+                    if not IsSupply(reagent.ids) then Reserve(reagent.ids or {}, crafts * (tonumber(reagent.qty) or 1), groupOf[recipeID]) end
+                end
                 for _, reagent in ipairs(reagents) do
                     for _, id in ipairs(reagent.ids or {}) do
                         if offers[id] then
@@ -272,7 +510,7 @@ function V.Plan(ahMode, selectedOnly)
     table.sort(covered, function(a, b) return a.recipe < b.recipe end)
     table.sort(unsized, function(a, b) return a.recipe < b.recipe end)
     local plan = { rows = {}, cost = 0, selected = selected and pool[selected].name or nil, reserve = BagReserve(),
-        blocked = blocked, covered = covered, unsized = unsized, groups = {}, ah = best, ahNone = ahMode and not best or nil, needSelection = needSelection or nil }
+        blocked = blocked, covered = covered, unsized = unsized, unheld = unheld, groups = {}, ah = best, ahNone = ahMode and not best or nil, needSelection = needSelection or nil }
     local slotsLeft = FreeSlots()          -- shared by every row: each new stack takes one
     if not slotsLeft then plan.bagUnknown = true end
     local ids = {}
@@ -445,8 +683,21 @@ function V.WhyEmpty(plan)
     for _, c in ipairs(plan.covered or {}) do
         parts[#parts + 1] = string.format("%s: you already hold enough for its %d crafts", c.recipe, c.crafts)
     end
+    -- the recipes with none of their held material, one piece per MATERIAL (56 recipes all needing Heavy Leather said it 56 times):
+    -- "no Heavy Leather in your bags (56 recipes)", or the recipe's own name when only one needs it
+    local byMaterial, order = {}, {}
     for _, b in ipairs(plan.blocked or {}) do
-        parts[#parts + 1] = string.format("%s needs %s and you hold none, so there is nothing to buy supplies for", b.recipe, b.material)
+        local entry = byMaterial[b.material]
+        if not entry then entry = { material = b.material, recipes = {} }; byMaterial[b.material] = entry; order[#order + 1] = entry end
+        entry.recipes[#entry.recipes + 1] = b.recipe
+    end
+    table.sort(order, function(a, b)
+        if #a.recipes ~= #b.recipes then return #a.recipes > #b.recipes end
+        return a.material < b.material
+    end)
+    for _, entry in ipairs(order) do
+        parts[#parts + 1] = #entry.recipes == 1 and string.format("%s needs %s and your bags hold none", entry.recipes[1], entry.material)
+            or string.format("no %s in your bags (%d recipes need it)", entry.material, #entry.recipes)
     end
     for _, u in ipairs(plan.unsized or {}) do
         parts[#parts + 1] = string.format("%s has only vendor materials, so there is no held material to size the purchase by", u.recipe)
@@ -486,8 +737,17 @@ local function Continue(run)
         if F.Owned(pending.id) >= pending.expected then
             pending.row.done = (pending.row.done or 0) + pending.amount
             run.spent = (run.spent or 0) + pending.amount / pending.row.bundle * pending.row.price
+            -- the batch is a purchase in the ledger, at the price the merchant asked for it (Bought.lua lots)
+            if F.Bought and F.Bought.RecordVendor then F.Bought.RecordVendor(pending.id, pending.amount, pending.amount / pending.row.bundle * pending.row.price) end
             run.waiting = nil
         elseif GetTime() >= pending.deadline then
+            -- the bags may hold part of the batch: those units were paid for and are recorded (never a paid batch lost)
+            local got = math.min(pending.amount, F.Owned(pending.id) - (pending.expected - pending.amount))
+            if got > 0 then
+                pending.row.done = (pending.row.done or 0) + got
+                run.spent = (run.spent or 0) + got / pending.row.bundle * pending.row.price
+                if F.Bought and F.Bought.RecordVendor then F.Bought.RecordVendor(pending.id, got, got / pending.row.bundle * pending.row.price) end
+            end
             Finish(run, "a purchase was not confirmed (bag space, a stock limit or a game prompt?).")
             return
         else
@@ -521,8 +781,51 @@ local function Continue(run)
     Finish(run)
 end
 
+-- A purchase the player makes by hand (a right-click, a Shift-click and its stack dialog, a Ctrl-click): every one goes through the game's BuyMerchantItem, which
+-- is watched (a hook after the call, nothing is changed or blocked). Only a material of a saved recipe is kept, and not while the "+" run is buying (it records its
+-- own batches). What arrived is the bag's gain (a purchase is confirmed by the bags, as the run does: the quantity argument's meaning is not relied on) at the price
+-- the merchant asks for one unit, recorded as a purchase (Bought.lua lots), so the crafts count it as bought and not as owned.
+local handBuys = {}   -- item ID -> { before = the bag count when the first of these buys was seen, unit = copper each, tries }
+local HAND_STEP, HAND_TRIES = 0.6, 4
+
+local function SettleHand(id)
+    local watch = handBuys[id]
+    if not watch then return end
+    local gain = F.Owned(id) - watch.before
+    if gain > 0 then
+        handBuys[id] = nil
+        if F.Bought and F.Bought.RecordVendor then F.Bought.RecordVendor(id, gain, gain * watch.unit) end
+    elseif watch.tries < HAND_TRIES then
+        watch.tries = watch.tries + 1
+        C_Timer.After(HAND_STEP, function() SettleHand(id) end)   -- (the bags may not have updated yet)
+    else
+        handBuys[id] = nil
+    end
+end
+
+function V.OnBuy(index)
+    if V.run or not (F.Bought and F.Bought.Resolve) or type(GetMerchantItemID) ~= "function" then return end
+    local id = GetMerchantItemID(index)
+    if not F.Integer(id, 1, 2147483647) or not F.Bought.Resolve(id) then return end
+    local offers = V.Offers()
+    local offer = offers and offers[id]
+    if not offer then return end
+    if handBuys[id] then return end   -- (several buys in a row: one watch, the first bag count, the gain of all of them)
+    handBuys[id] = { before = F.Owned(id), unit = offer.price / offer.bundle, tries = 0 }
+    C_Timer.After(HAND_STEP, function() SettleHand(id) end)
+end
+
+local buysHooked = false
+function V.HookBuys()
+    if buysHooked then return true end
+    if type(BuyMerchantItem) ~= "function" or type(hooksecurefunc) ~= "function" then return false end
+    hooksecurefunc(_G, "BuyMerchantItem", function(index) V.OnBuy(index) end)
+    buysHooked = true
+    return true
+end
+
 -- The "+" click: buys the whole plan shown in the tooltip. Returns true when a purchase was started.
-function V.Buy(ahMode, selectedOnly)
+function V.Buy(ahMode, selectedOnly, prefer)
     if V.run then return false, "already buying" end
     if not V.open then return false, "no vendor window" end
     if type(InCombatLockdown) == "function" and InCombatLockdown() then
@@ -533,7 +836,7 @@ function V.Buy(ahMode, selectedOnly)
         F.Print("this client has no BuyMerchantItem: the + button cannot buy.")
         return false, "api"
     end
-    local plan, why = V.Plan(ahMode, selectedOnly)
+    local plan, why = V.Plan(ahMode, selectedOnly, prefer)
     if not plan then F.Print("cannot read the vendor (" .. tostring(why) .. ").") return false, why end
     if plan.needSelection then
         F.Print("select a recipe in the profession window first: Ctrl-click buys for the selected recipe only.")
@@ -549,6 +852,7 @@ function V.Buy(ahMode, selectedOnly)
             or plan.bagShort and ("no room: your bags would have fewer than " .. plan.reserve .. " free slots left.")
             or (plan.short and "nothing to buy: you cannot afford any of it.")
             or (why and ("nothing to buy here: " .. why .. "."))
+            or (plan.unheld > 0 and "nothing to buy here: none of the materials these recipes need are in your bags.")
             or "nothing to buy here: this vendor sells none of the materials your recipes use.")
         return false, "empty"
     end
@@ -581,6 +885,7 @@ local function Tip(button)
     local ahMode = type(IsShiftKeyDown) == "function" and IsShiftKeyDown() == true   -- Shift held: the AH plan (BestAH)
     local selectedOnly = not ahMode and type(IsControlKeyDown) == "function" and IsControlKeyDown() == true   -- Ctrl held: the selected recipe alone
     local plan = V.Plan(ahMode, selectedOnly)
+    local group = (not V.run and not selectedOnly) and V.Conflict() or nil   -- (recipes that share a held material: a click opens the chooser)
     GameTooltip:SetOwner(button, "ANCHOR_CURSOR_RIGHT")
     GameTooltip:ClearLines()
     S.StartRules()
@@ -588,6 +893,8 @@ local function Tip(button)
     if ahMode and plan and plan.ah then S.Line(GameTooltip, "AH crafts", tostring(plan.ah.count)) end
     if V.run then
         S.Reason(GameTooltip, "Buying...")
+    elseif group then
+        S.Reason(GameTooltip, (F.ItemMeta(group.material).name or "A material") .. " is shared: click to choose a recipe.")
     elseif not plan or #plan.rows == 0 then
         if plan and plan.selected then S.Reason(GameTooltip, "For " .. plan.selected) end
         local lines = IdleLines(plan)
@@ -627,6 +934,18 @@ local function Tip(button)
     S.FitRules(GameTooltip)   -- (the lines are as wide as the tooltip the other lines made)
 end
 
+-- The chooser beside the "+" (the Create All one, Craft.lua): a click on a recipe buys the supplies for it (the modifier held at that click picks the AH plan
+-- for the recipes limited by other materials: none here, the chosen recipe is planned as it is).
+function V.ToggleChooser(group)
+    if not (V.button and F.Craft and F.Craft.ToggleChooser) then return false end
+    F.Craft.ToggleChooser(group, V.button, function(entry) V.Buy(false, false, entry.id) end, V)
+    return true
+end
+
+function V.HideChooser()
+    if F.Craft and F.Craft.HideChooser and V.flyout then F.Craft.HideChooser(V.flyout) end
+end
+
 -- Creates the button on the merchant window the first time it is needed. The merchant frame's name is the
 -- usual one (MerchantFrame); if it does not exist there is no button and /dpp status says so.
 function V.EnsureButton()
@@ -643,7 +962,13 @@ function V.EnsureButton()
     button.label:SetTextColor(F.UI.W.GOLD[1], F.UI.W.GOLD[2], F.UI.W.GOLD[3])
     button:SetScript("OnClick", function()
         local shift = type(IsShiftKeyDown) == "function" and IsShiftKeyDown() == true
-        V.Buy(shift, not shift and type(IsControlKeyDown) == "function" and IsControlKeyDown() == true)   -- Shift: the AH plan; Ctrl: the selected recipe
+        local ctrl = not shift and type(IsControlKeyDown) == "function" and IsControlKeyDown() == true
+        if not V.run and not ctrl then   -- recipes that share a held material: the player chooses (a second click closes the chooser)
+            if V.flyout and V.flyout:IsShown() then V.HideChooser(); return end
+            local group = V.Conflict()
+            if group and V.ToggleChooser(group) then return end
+        end
+        V.Buy(shift, ctrl)   -- Shift: the AH plan; Ctrl: the selected recipe
     end)
     button:HookScript("OnEnter", Tip)
     -- Shift or Ctrl pressed or released over the button: its tooltip is redrawn (the AH plan shows while Shift is held, the selected recipe's while Ctrl is)
@@ -686,11 +1011,13 @@ end
 
 function V.OnMerchantShow()
     V.open = true
+    V.HookBuys()
     V.Refresh()
 end
 
 function V.OnMerchantClosed()
     V.open = false
+    V.HideChooser()
     V.Cancel("the vendor window closed.")
     V.Refresh()
 end

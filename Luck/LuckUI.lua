@@ -93,6 +93,21 @@ end
 
 local frame, rows = nil, {}
 
+-- Is there old data (saved before the ledger) in this scope that the window is not showing? For the line that says so under the list.
+local function HiddenOldData(scope, def, prof)
+    if F.db and F.db.luckOld == true then return false end
+    if def.sales then
+        for _, entry in pairs(F.Sales.Root(scope) or {}) do
+            if type(entry) == "table" and ((F.Number(entry.p) and entry.p > 0) or (F.Number(entry.s) and entry.s > 0)) then return true end
+        end
+        return false
+    end
+    for _, entry in pairs(F.Luck.Root(scope) or {}) do
+        if type(entry) == "table" and (entry.prof or "cooking") == prof and type(entry.ranks) == "table" and next(entry.ranks) ~= nil then return true end
+    end
+    return false
+end
+
 local function Scope()
     local scope = F.db and F.db.luckScope
     return (scope == "char" or scope == "life") and scope or "session"
@@ -133,12 +148,15 @@ local function Cells(r)
     local rankZero = r.ranks and r.ranks[0] and r.ranks[0].x > 0
     if rankZero then cells.luck = { "extras?!", W.RED }   -- nothing is expected at rank 0: the assumption would be wrong
     else cells.luck = { LuckText(r.z) } end
-    -- the money: the vendor figures, or for an item marked as sold at the AH what the AH sales ledger recorded for the units sold (Luck.lua
-    -- ahView), as the "Auction House" row under the Total does for all of those together; "-" while none of it is recorded as sold
+    -- the money: the vendor figures, or for an item marked as sold at the AH its materials and the units made at today's AH price (Luck.lua
+    -- ahView), as the "Auction House" row under the Total does for all of those together; "-" while it has no price
     local m = r
     if r.ah then m = r.ahView or { k = 0 } end
-    if r.ah and not r.ahView then   -- nothing of it recorded as sold at the AH yet (see its tooltip)
+    if r.ah and not r.ahView then   -- no AH price for it (see its tooltip)
         cells.spent, cells.gained, cells.profit, cells.hour = { "-", W.GREY }, { "-", W.GREY }, { "-", W.GREY }, { "-", W.GREY }
+    elseif m.k > 0 and m.priced == false then   -- an AH item with no price today: what it cost is known, what it is worth is not
+        cells.spent = { F.Money(m.s) .. (m.u > 0 and " |cffff9933*|r" or ""), W.TEXT }
+        cells.gained, cells.profit, cells.hour = { "-", W.GREY }, { "-", W.GREY }, { "-", W.GREY }
     elseif m.k > 0 then
         local star = m.u > 0 and " |cffff9933*|r" or ""
         cells.spent = { F.Money(m.s) .. star, W.TEXT }
@@ -155,7 +173,7 @@ local function Cells(r)
     else
         cells.spent, cells.gained, cells.profit, cells.hour = { "-", W.GREY }, { "-", W.GREY }, { "-", W.GREY }, { "-", W.GREY }
     end
-    cells.avg = (m.k > 0 and (not r.ah or r.ahView)) and { F.Money(math.floor(m.g / m.k)), W.TEXT } or { "-", W.GREY }
+    cells.avg = (m.k > 0 and m.g and (not r.ah or r.ahView)) and { F.Money(math.floor(m.g / m.k)), W.TEXT } or { "-", W.GREY }
     return cells
 end
 
@@ -184,7 +202,7 @@ local Items, Crafts, Seconds, Grey, ItemLabel = St.Items, St.Crafts, St.Seconds,
 
 -- What each control of the window says on hover: the same short labelled lines as the main window's toolbar (UI.lua ShowControlTip).
 local TIPS = {}
-function TIPS.ah() return { "Sold at AH", { "Counts", "units sold, from AH sales" }, { "Row", "Auction House, not Vendor" } } end
+function TIPS.ah() return { "Sold at AH", { "Counts", "units made, at today's AH price" }, { "Row", "Auction House, not Vendor" } } end
 function TIPS.del(armed)
     if armed then return { "Delete row", { text = "Click again to delete", color = { 1, 0.4, 0.4 } } } end
     return { "Delete row", { "Scope", "this one only" }, { hint = "Click twice" } }
@@ -196,6 +214,8 @@ function TIPS.char() return { "Character", { "Counts", "this character, saved" }
 function TIPS.life() return { "Lifetime", { "Counts", "all characters, saved" } } end
 function TIPS.reset() return { "Reset session", { "Clears", "this session's counts" } } end
 function TIPS.crafted() return { "Crafted", { "Shows", "items you crafted" }, { "Untick", "every item you sold" } } end
+function TIPS.oldData() return { "Old data", { "Counts", "figures kept from before" }, { "Ticked", "merged with the new" } } end
+function TIPS.ownMats() return { "Count owned mats", { "In Spent", "materials you did not buy" }, { "Priced", "at market when used" } } end
 function TIPS.search() return { "Search", { "Matches", "part of an item's name" }, { "Total row", "counts the whole list" }, { "Esc", "clears" } } end
 function TIPS.market()
     return { "Current Market Values", { "Counts", "units at today's AH price" }, { "Minus", St.Percent("5%") .. " cut, deposit back" }, { "Unticked", "type the money" } }
@@ -275,6 +295,7 @@ local function ShowProfitTip(row, refresh)
         elseif item.x > 0 then
             Note(tip, "No crafting cost: auctions only")
         end
+        if item.unitCost and (item.uncosted or 0) > 0 then Note(tip, item.uncosted .. " sold with no cost on record") end
         Line(tip, "Profit", Signed(item.profit))
         if item.x > 0 then Line(tip, "Per unit sold", Signed(math.floor(item.profit / item.x))) end
         W.ShowLines(row, tip, refresh)
@@ -293,17 +314,18 @@ local function ShowProfitTip(row, refresh)
         W.ShowLines(row, tip, refresh)
         return
     end
-    local view = item.ahView   -- sold at the AH: what the AH sales ledger recorded for the units sold
+    local view = item.ahView   -- sold at the AH: the units made at today's price (Luck.lua ahView)
     if item.ah and not view then
-        Note(tip, "None recorded as sold at the AH yet")
+        Note(tip, "No craft with a known cost yet")
+    elseif view and view.priced == false then
+        Line(tip, Grey("Materials: ") .. Crafts(view.k) .. Grey(" x ") .. F.Money(math.floor(view.s / view.k)), F.Money(view.s))
+        Note(tip, "No AH price when it was crafted")
     elseif view then
-        Line(tip, Grey("Received: ") .. Items(view.sold) .. Grey(" sold"), F.Money(view.received))
-        Line(tip, "Deposits paid", F.Money(view.deposits))
-        Line(tip, Grey("Materials: ") .. Items(view.sold) .. Grey(" sold x ") .. F.Money(view.sold > 0 and math.floor(view.s / view.sold) or 0), F.Money(view.s))
+        Line(tip, Grey("Made at AH: ") .. Items(math.floor(view.units + 0.5)) .. Grey(" x ") .. F.Money(view.units > 0 and math.floor(view.g / view.units) or 0), F.Money(view.g))
+        Line(tip, Grey("Materials: ") .. Crafts(view.k) .. Grey(" x ") .. F.Money(math.floor(view.s / view.k)), F.Money(view.s))
         Line(tip, "Profit", Signed(view.g - view.s))
         if item.secs and view.secs > 0 then Line(tip, "Per hour", Signed((view.g - view.s) * 3600 / view.secs)) end
-        Note(tip, "Only units sold at the AH count; " .. item.c .. " crafted")
-        if view.partial then Note(tip, "* some units were posted before this addon watched") end
+        Note(tip, "Real sales: the AH tab")
     elseif item.k > 0 then
         local made = item.g
         local profit = made - item.s
@@ -405,9 +427,9 @@ local function SortValue(item, key)
     if key == "luck" then return item.z end
     if key == "spent" then return money.k > 0 and money.s or nil end
     if key == "gained" then return money.k > 0 and money.g or nil end
-    if key == "avg" then return money.k > 0 and money.g / money.k or nil end
-    if key == "profit" then return money.k > 0 and (money.g - money.s) or nil end
-    if key == "hour" then return (money.k > 0 and money.secs and money.secs > 0) and ((money.g - money.s) * 3600 / money.secs) or nil end
+    if key == "avg" then return (money.k > 0 and money.g) and money.g / money.k or nil end
+    if key == "profit" then return (money.k > 0 and money.g) and (money.g - money.s) or nil end
+    if key == "hour" then return (money.k > 0 and money.g and money.secs and money.secs > 0) and ((money.g - money.s) * 3600 / money.secs) or nil end
     return nil
 end
 
@@ -687,6 +709,8 @@ function U.Refresh()
     end
     frame.crafted:SetShown(def.sales == true)
     frame.crafted.mark:SetShown(not F.db or F.db.salesCrafted ~= false)
+    frame.oldData.mark:SetShown(F.db ~= nil and F.db.luckOld == true)
+    frame.ownMats.mark:SetShown(not F.db or F.db.luckOwn ~= false)
     frame.reset:SetShown(Scope() == "session")   -- (Character and Lifetime are not reset from here)
     local listed = #data.items
     if search ~= "" then
@@ -792,6 +816,7 @@ function U.Refresh()
         lines[#lines + 1] = "Nothing counted yet."
         if F.Luck.seen == 0 then lines[#lines + 1] = "No craft message seen since login." end
     end
+    if HiddenOldData(Scope(), def, prof) then lines[#lines + 1] = "Old data is hidden: tick Old data (top right) to merge it." end
     frame.summary:SetText(table.concat(lines, "\n"))
     local height = frame.summary:GetStringHeight()
     local summaryH = #lines > 0 and (F.Number(height) and math.ceil(height) or 40) or 0
@@ -805,7 +830,7 @@ function U.Refresh()
         summaryH = F.Number(h) and math.ceil(h) or 14
     end
     local block = summaryH > 0 and (4 + summaryH) or 0   -- the notes under the Total row
-    -- one more row under the Total: the items marked as sold at the AH, added up from what the AH sales ledger recorded (tabs with recipes only)
+    -- one more row under the Total: the items marked as sold at the AH, added up at today's AH prices (tabs with recipes only)
     -- The main row is "Vendor" on a tab with recipes (the items not ticked); it is left out when every item is ticked.
     local hasAH = hasTotal and ahCount > 0
     local hasVendor = hasTotal and data.recipes - ahCount > 0
@@ -1151,6 +1176,30 @@ local function Build()
     frame.crafted:SetSize(70, 18)
     frame.crafted:ClearAllPoints()
     frame.crafted:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -(SIDE + 208), -(FILTER_Y + 1))   -- (left of the search box)
+
+    -- The two switches of the money figures, at the right end of the title bar, left of the close button: the old data (kept from before the ledger) merged in or
+    -- not (default off), and the materials the player did not buy counted in Spent or not (default on).
+    frame.ownMats = W.MakeCheck(frame, "Count owned mats", TIPS.ownMats, 0, 0,
+        function()
+            F.db.luckOwn = F.db.luckOwn == false   -- (on, the default, becomes false; false becomes true)
+            U.Refresh()
+        end)
+    frame.ownMats:SetSize(124, 18)
+    frame.ownMats:ClearAllPoints()
+    frame.ownMats:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -(40 + 82 + 8), -8)
+    frame.oldData = W.MakeCheck(frame, "Old data", TIPS.oldData, 0, 0,
+        function()
+            F.db.luckOld = F.db.luckOld ~= true
+            page = 1
+            U.Refresh()
+        end)
+    frame.oldData:SetSize(82, 18)
+    frame.oldData:ClearAllPoints()
+    frame.oldData:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -40, -8)
+    -- above the title bar's drag handle, which covers this strip (a click on a box under it did nothing: human report 2026-12-04)
+    frame.handle = handle
+    frame.ownMats:SetFrameLevel(handle:GetFrameLevel() + 5)
+    frame.oldData:SetFrameLevel(handle:GetFrameLevel() + 5)
 
     -- Search:
     -- at the right end of that row. Filters the list on every tab to the items whose name contains the text, as you type; not saved.

@@ -6,7 +6,7 @@
 -- kind = Trainer, Vendor, Quest or Drop; by = the name of the vendor, quest or creature (the vendor first: a recipe that can be bought is
 -- listed as bought), nil when Wowhead names none; skill = the skill it is learned at; item = the recipe item; vend = { A = , H = } the
 -- vendor (an F.CATALOG_NPCS id) the Alliance and the Horde buy it from, when read; when = a short note on when it can be had (a season, a
--- release that is not out yet), from the human, not from Wowhead.
+-- release that is not out yet), entered manually, not from Wowhead.
 local addonName, F = ...
 F.CATALOG = F.CATALOG or {}
 F.CATALOG.cooking = {

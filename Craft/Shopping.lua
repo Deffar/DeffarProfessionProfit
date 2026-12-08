@@ -66,7 +66,7 @@ function F.ClearOldLists(keep)
     return deleted
 end
 
--- Every [A] is a fresh scan: what the character already holds is NOT taken off what is bought (human, 2026-11-27: "you have 100 murloc eyes in
+-- Every [A] is a fresh scan: what the character already holds is NOT taken off what is bought ("you have 100 murloc eyes in
 -- inventory, buy X more" is not wanted; buy everything within the margin, odds and budget). The plan, the list quantities and the buy-depth check all
 -- count held units as 0; only what is bought AFTER the click is counted (`owned0` is the bag count at the click, `won` the purchases), so the quantity
 -- box still goes back to 0 when everything asked for has been bought.
@@ -249,7 +249,7 @@ local function EnforceQuantity(itemID, target, tries)
 end
 
 -- What is held of a material of the list now: the bags, but never less than what was held at the click plus what the "You won an auction" notifications
--- added up to (the bags lag behind a purchase). Human report 2026-11-29: after buying 519 murloc eyes the crab meat's window said "quantity set to 64"
+-- added up to (the bags lag behind a purchase). Observed 2026-11-29: after buying 519 murloc eyes the crab meat's window said "quantity set to 64"
 -- (the eyes' crafts were counted as the 128 units still listed / 2, the 519 bought not yet in the bags), not the 259 it had been told before.
 local function HeldNow(a, id)
     return math.max(F.Owned(id), (a.owned0 or 0) + (a.won or 0))
@@ -257,7 +257,7 @@ end
 
 -- The crafts the auction house lets this material make, from what its listings held when they were last read (`units` under the limit, `seenHeld`
 -- what was in the bags then) and what is in the bags NOW: units bought since are no longer there to buy, and what is held counts. Worked out when
--- asked, never kept: right after a purchase the bags may not have the bought units yet, and a number kept from then is wrong (human report
+-- asked, never kept: right after a purchase the bags may not have the bought units yet, and a number kept from then is wrong (observed
 -- 2026-11-26: "murloc eye allows only 11 crafts" after buying 500 eyes). nil until the material's listings have been read.
 local function CraftsOf(a, id)
     if not (a and a.seenHeld) then return nil end
@@ -281,7 +281,7 @@ local function VendorLimited(id, cap)
 end
 
 -- The recipe's evaluation with the auction materials priced at what their listings showed (`list.live`, copper per unit) instead of the price
--- Auctionator had stored: the same margin and odds rules then give limits that fit today's listings (human, 2026-11-27: the limit came from an older,
+-- Auctionator had stored: the same margin and odds rules then give limits that fit today's listings (the limit came from an older,
 -- lower stored price than the live listings, so nothing was "under the limit"). A copy; the row's own evaluation is never changed.
 local function EvaluatedAtLivePrices(ev, live)
     if not (ev and live and next(live)) then return ev end
@@ -304,7 +304,7 @@ local function EvaluatedAtLivePrices(ev, live)
 end
 
 -- The finished item of the list (added to it so its price is looked at too, never to be bought): its buy window's quantity goes to 0 and stays 0
--- (Auctionator may preselect a quantity again as the results arrive: checked a few more times, only ever set to 0). Human request 2026-12-01.
+-- (Auctionator may preselect a quantity again as the results arrive: checked a few more times, only ever set to 0).
 local function ZeroQuantity(itemID, tries)
     local box = BuyQuantityBox(itemID)
     local shown = box and tonumber(box:GetText())
@@ -354,7 +354,7 @@ local function EvaluateDepth(itemID)
     end
     -- what is still to buy: the list's quantity less what has come into the bags since it was made
     -- (the bags lag behind a purchase: "You won an auction for x569" is said before the 569 are counted, so what the won notifications added up to
-    -- (`won`, Bought.lua OnPurchase) counts as well; whichever is larger; human report 2026-11-27: "169 of 569 under" right after buying the 569)
+    -- (`won`, Bought.lua OnPurchase) counts as well; whichever is larger; observed 2026-11-27: "169 of 569 under" right after buying the 569)
     local gained = math.max(0, F.Owned(itemID) - (active.owned0 or 0), active.won or 0)
     local remaining = math.max(0, active.need - gained)
     -- The limit was worked out for the crafts the list asked for. If fewer units than that are listed under
@@ -372,7 +372,7 @@ local function EvaluateDepth(itemID)
     if active.ev and active.opts and cap >= 1 then
         for _ = 1, 25 do
             local crafts = math.min(math.floor((gained + math.min(depth.units, remaining)) / qty), others)
-            -- no craft at all (nothing listed under the limit): the limit stays what it was, it is not "0c" (human report 2026-11-27: Tender Crab Meat
+            -- no craft at all (nothing listed under the limit): the limit stays what it was, it is not "0c" (observed 2026-11-27: Tender Crab Meat
             -- "none at or under 0c (cheapest 7s)" after the murloc eyes were limited to 78 crafts)
             if crafts < 1 then break end
             local caps = F.Calc.PlanCaps(liveEv, active.opts, crafts)
@@ -408,34 +408,37 @@ local function EvaluateDepth(itemID)
             end
         end
     end
-    -- everything asked for is bought: one state, however the limit or the other materials move afterwards (human report 2026-11-30: "already have the
+    -- everything asked for is bought: one state, however the limit or the other materials move afterwards (observed 2026-11-30: "already have the
     -- 238" said twice for each material after buying). It still runs the quantity box below, but says its line once.
     local done = remaining == 0
     local key = done and "done" or (target .. ":" .. cap .. ":" .. remaining .. ":" .. tostring(others < math.huge and others or "-"))
     active.target, active.units, active.others, active.heldSeen = target, depth.units, others < math.huge and others or nil, held
-    if active.lastKey == key and not done then return end
-    active.lastKey = key
     local limit = F.Money(cap)
-    -- lower the buy window's quantity box when it is open on this item and shows more than the target
-    local set = false
-    if F.db.autoQuantity ~= false then
-        local box = BuyQuantityBox(itemID)
-        local shown = box and tonumber(box:GetText())
-        active.boxSeen, active.boxShown = box ~= nil, shown
-        if target >= 1 then
-            if shown and shown > target then
-                box:SetNumber(target)
+    -- lower the buy window's quantity box when it is open on this item and shows more than the target; to 0 when the target is 0 (nothing under the
+    -- limit, another material allows no craft, or everything asked for is bought). Checked on EVERY look at the listings: Auctionator puts its own
+    -- quantity back when a window is reopened, and an unchanged result must not leave that quantity in place.
+    local function ApplyBox()
+        local set = false
+        if F.db.autoQuantity ~= false then
+            local box = BuyQuantityBox(itemID)
+            local shown = box and tonumber(box:GetText())
+            active.boxSeen, active.boxShown = box ~= nil, shown
+            if target >= 1 then
+                if shown and shown > target then
+                    box:SetNumber(target)
+                    set = true
+                end
+            elseif shown and shown ~= 0 then
+                box:SetNumber(0)   -- no unit may be bought (nothing at or under the limit, another material allows no craft, or everything is bought): a 0 (Auctionator's box takes one, observed 2026-11-26)
                 set = true
             end
-        elseif depth.units == 0 and remaining > 0 and shown and shown ~= 0 then
-            box:SetNumber(0)   -- nothing at or under the limit: the old quantity is no use (and is not left for a careless click); Auctionator's box takes a 0 (human, 2026-11-26)
-            set = true
-        elseif remaining == 0 and shown and shown ~= 0 then
-            box:SetNumber(0)   -- everything asked for is bought: the box goes back to 0 as it does when nothing is under the limit (human, 2026-11-27)
-            set = true
+            if set and target >= 1 then EnforceQuantity(itemID, target, 3) end
         end
-        if set and target >= 1 then EnforceQuantity(itemID, target, 3) end
+        return set
     end
+    if active.lastKey == key and not done then ApplyBox(); return end
+    active.lastKey = key
+    local set = ApplyBox()
     -- Only what needs your attention gets a line: nothing under the limit, or fewer units than the quantity
     -- box would buy. When every unit still to buy is under the limit there is nothing to say.
     -- (a drop of a copper or two is not worth saying)
@@ -671,6 +674,13 @@ function F.SendShoppingList(row)
     -- what the auction house lets this list buy, shared by its materials (EvaluateDepth): crafts need ALL their materials, so the one with
     -- the fewest units under its limit decides how many of every other one is worth buying
     local listState = { crafts = {}, materials = {}, order = {}, planned = crafts }
+    -- an earlier list's limits and targets end here (they never decide this list's quantities) but come back when no new list is made: the old list is still in Auctionator
+    local previous = {}
+    for id, a in pairs(F.activeCaps) do previous[id] = a; F.activeCaps[id] = nil end
+    local function Restore()
+        for id in pairs(F.activeCaps) do F.activeCaps[id] = nil end
+        for id, a in pairs(previous) do F.activeCaps[id] = a end
+    end
     for index, line in ipairs(row.ev.reagents) do
         local id = line.id
         local name = id and F.ItemMeta(id).name or nil
@@ -705,6 +715,7 @@ function F.SendShoppingList(row)
         else
             F.Print("nothing to buy for " .. craft .. ".")
         end
+        Restore()
         return 0
     end
 
@@ -740,6 +751,7 @@ function F.SendShoppingList(row)
     local ok, problem = pcall(api.CreateShoppingList, F.CALLER, listName, terms)
     if not ok then
         F.Print("Auctionator did not accept the list: " .. tostring(problem))
+        Restore()
         return nil
     end
     if auto then F.SearchShoppingList(listName) end

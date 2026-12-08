@@ -14,6 +14,30 @@ F.Craft = C
 
 local MAX = 2147483647
 
+-- The rows (prices worked out) are the expensive part of everything the "+" does: a refresh, a tooltip and a click each ask for them several times (the
+-- best craft, the shared-material search, the plan and the shortages). Inside one such action (Memoised) each kind of rows is worked out once; nothing is
+-- kept between actions (prices and bags change). Only the recipes wanted are priced (BuildRows' `keep`): the ones the bags can make a craft of, or for the
+-- shortages the ones whose main material is held; a recipe the bags cannot start was never part of the answer.
+local rowsMemo
+local unpackAll = table.unpack or unpack
+local function Rows(prof, kind, keep)
+    local key = tostring(prof) .. "/" .. kind
+    if rowsMemo and rowsMemo[key] then return rowsMemo[key] end
+    local rows = F.BuildRows(prof, keep) or {}
+    if rowsMemo then rowsMemo[key] = rows end
+    return rows
+end
+
+-- Runs fn(...) with the rows worked out once per kind; a nested call shares the outer one's. An error still clears the memo. Returns fn's results (up to 5).
+local function Memoised(fn, ...)
+    if rowsMemo then return fn(...) end
+    rowsMemo = {}
+    local result = { pcall(fn, ...) }
+    rowsMemo = nil
+    if not result[1] then error(result[2], 0) end
+    return unpackAll(result, 2, 6)
+end
+
 -- The profession (cooking, engineering, tailoring, leatherworking) the open window is, or nil when it is neither one of those nor the player's own.
 function C.WindowProfession()
     local api = _G.C_TradeSkillUI
@@ -82,8 +106,8 @@ end
 -- The craft to make: { id, name, profit (copper per craft), crafts }, the one with the best profit per craft among the profession's
 -- saved recipes the bags allow at least one craft of and whose requirements are met; nil when there is none. The second value says whether
 -- any recipe could be made by the materials, the third lists those skipped for an unmet requirement ({ name, profit, needs }).
--- `profit` is per craft and follows the click, never the panel's "Sell at AH" box (human, 2026-11-30: "it should never be adjusted by what's
--- ticked in the addon, only what's held when clicking the +"): a plain click ranks by what a VENDOR pays for the result, Shift (`ah`) by the
+-- `profit` is per craft and follows the click, never the panel's "Sell at AH" box:
+-- a plain click ranks by what a VENDOR pays for the result, Shift (`ah`) by the
 -- auction house price after its cut, each less what the materials cost now. nil when that view has no price or a material has none.
 local function Entry(row, crafts, ah)
     local ev = row.ev
@@ -98,8 +122,10 @@ local function Entry(row, crafts, ah)
     return entry
 end
 
+local function CanStart(_, recipe) return C.Crafts(recipe) >= 1 end   -- (the rows' filter: the recipes the bags allow a craft of)
+
 function C.Best(prof, ah)
-    local rows = F.BuildRows(prof)
+    local rows = Rows(prof, "make", CanStart)
     local best, any
     local skipped, makeable = {}, {}
     for _, row in ipairs(rows or {}) do
@@ -127,8 +153,9 @@ function C.Best(prof, ah)
 end
 
 -- Recipes the bags hold the main material of (what no vendor sells: the meat) but not enough of a supply (something a vendor sells, so a
--- vendor price has been saved for it: the apples, the water) for all the crafts that material allows: { out, name, crafts, missing = { { id,
--- need = units still lacking } } }, the fewest crafts first (the order the vendor "+" buys in). `crafts` is what the main material allows.
+-- vendor price has been saved for it: the apples, the water) for all the crafts that material allows: { out, name, crafts, more, missing = { { id,
+-- need = units still lacking } } }, the fewest crafts first (the order the vendor "+" buys in). `crafts` is what the main material allows, `more` how many
+-- of those the supplies held do not yet cover (the tooltip shows it: 600 makeable now and 60 spices lacking read "x60", observed 2026-12-05).
 function C.Shortages(prof)
     local sold = F.db and type(F.db.vendorBuy) == "table" and F.db.vendorBuy or {}
     local function IsSupply(ids)
@@ -142,26 +169,38 @@ function C.Shortages(prof)
         for _, id in ipairs(type(ids) == "table" and ids or {}) do have = have + F.Owned(id) end
         return have
     end
+    local function MainCrafts(recipe)   -- (the crafts the main materials allow, whatever the supplies held)
+        local crafts
+        for _, reagent in ipairs(recipe.r) do
+            if not IsSupply(reagent.ids) then
+                local n = math.floor(Held(reagent.ids) / (tonumber(reagent.qty) or 1))
+                crafts = crafts and math.min(crafts, n) or n
+            end
+        end
+        return crafts
+    end
+    local function MainHeld(_, recipe)
+        if type(recipe) ~= "table" or type(recipe.r) ~= "table" then return false end
+        local crafts = MainCrafts(recipe)
+        return crafts ~= nil and crafts >= 1
+    end
     local list = {}
-    for _, row in ipairs(F.BuildRows(prof) or {}) do
+    for _, row in ipairs(Rows(prof, "short", MainHeld)) do
         local recipe = row.recipe
         if not row.unknown and type(recipe) == "table" and type(recipe.r) == "table" then
-            local crafts
-            for _, reagent in ipairs(recipe.r) do
-                if not IsSupply(reagent.ids) then
-                    local n = math.floor(Held(reagent.ids) / (tonumber(reagent.qty) or 1))
-                    crafts = crafts and math.min(crafts, n) or n
-                end
-            end
+            local crafts = MainCrafts(recipe)
             if crafts and crafts >= 1 then
                 local missing = {}
+                local now = crafts   -- the crafts the supplies held already allow (listed above as makeable): the lacking ones add `more`
                 for _, reagent in ipairs(recipe.r) do
                     if IsSupply(reagent.ids) and F.Integer((reagent.ids or {})[1], 1, MAX) then
-                        local lacking = crafts * (tonumber(reagent.qty) or 1) - Held(reagent.ids)
+                        local per = tonumber(reagent.qty) or 1
+                        local lacking = crafts * per - Held(reagent.ids)
                         if lacking > 0 then missing[#missing + 1] = { id = reagent.ids[1], need = lacking } end
+                        now = math.min(now, math.floor(Held(reagent.ids) / per))
                     end
                 end
-                if #missing > 0 then list[#list + 1] = { out = recipe.out, name = row.name, crafts = crafts, missing = missing } end
+                if #missing > 0 then list[#list + 1] = { out = recipe.out, name = row.name, crafts = crafts, more = crafts - now, missing = missing } end
             end
         end
     end
@@ -198,7 +237,7 @@ end
 function C.AuctionValue(entry)
     local ah = F.AuctionPrice(entry.out)
     if not (ah and entry.factor) then return nil end
-    return math.floor(math.floor(ah * (1 - F.AH_CUT)) * entry.factor)
+    return math.floor(ah * (1 - F.AH_CUT) * entry.factor)
 end
 
 -- What a click would do, as lines for the tooltip and the chat: { text, ok } where ok is whether a craft would start.
@@ -221,7 +260,7 @@ function C.Line(entry)
 end
 
 -- After a craft was asked for: when the game has not started it a moment later (no cast, no repeating craft), say so with what it told us: the
--- error line it printed (UI_ERROR_MESSAGE, watched for that moment only) and what it says about the recipe (human report 2026-11-27: the chooser
+-- error line it printed (UI_ERROR_MESSAGE, watched for that moment only) and what it says about the recipe (observed 2026-11-27: the chooser
 -- click printed the chat line but "no craft starts", cause unknown, so the game's own answer is shown). Only where the client has the calls to
 -- tell a started craft (UnitCastingInfo or IsRecipeRepeating); nothing otherwise.
 local function WatchStart(entry, pending, via, onFail)
@@ -286,11 +325,11 @@ function C.Start(entry, text, onFail)
     local api = _G.C_TradeSkillUI
     if not F.Has(api, "CraftRecipe") then F.Print("this client has no function to start a craft."); return end
     -- double-click guard: a second click within half a second does nothing (and says so: a click that starts nothing must not be silent). It was 2 s,
-    -- which blocked the human's next craft after stopping one ("press +, choose, it starts, stop it, press + and choose again").
+    -- which blocked the next craft after stopping one ("press +, choose, it starts, stop it, press + and choose again").
     if not F.Throttle("craftclick", 0.5) then F.Print("wait a moment: a craft was just started."); return end
-    -- (FOR-0214) The human's BugGrabber log (2026-11-27): "[ADDON_ACTION_BLOCKED] AddOn 'DeffarProfessionProfit' tried to call the protected function" with the stack
+    -- (FOR-0214) The BugGrabber log (2026-11-27): "[ADDON_ACTION_BLOCKED] AddOn 'DeffarProfessionProfit' tried to call the protected function" with the stack
     -- CreateAll -> Blizzard_ProfessionsTransaction CraftRecipe -> this file: crafting is a protected call, and the game blocks it while the execution is
-    -- tainted. The + crafted all the Hot Wolf Ribs, a recipe the human had selected in the window's list themselves; the Sliders were blocked after the
+    -- tainted. The + crafted all the Hot Wolf Ribs, a recipe manually selected in the window's list; the Sliders were blocked after the
     -- addon had selected them (CraftingPage:SelectRecipe / OpenRecipe run in insecure code and leave the recipe data tainted until a secure selection
     -- replaces it). So the addon never selects a recipe for a craft: the selected recipe is crafted with the window's own Create All, any other with a plain
     -- CraftRecipe(id, n) (what the + button did on 2026-11-24), and when the game does not start it the player is told to select it in the window's list.
@@ -333,7 +372,7 @@ function C.Click()
         end
     end
     -- two or more recipes that gain money share a material you cannot cover for both: the player chooses which one (C.Conflict), but only after the
-    -- crafts that share nothing with them (human: "craft Hot Wolf Ribs first, then when the next step includes the shared meat, the list appears")
+    -- crafts that share nothing with them ("craft Hot Wolf Ribs first, then when the next step includes the shared meat, the list appears")
     local shift = type(IsShiftKeyDown) == "function" and IsShiftKeyDown() == true
     local group, free = C.Conflict(prof, shift)
     if group then
@@ -347,7 +386,7 @@ function C.Click()
     C.Start(best, text)
 end
 
--- Recipes that compete for the materials in the bags (human request, 2026-11-27: Lean Venison against Savory Stag Sliders, both made from the Stag
+-- Recipes that compete for the materials in the bags (Lean Venison against Savory Stag Sliders, both made from the Stag
 -- Meat held, one sold to a vendor and the other at the auction house). A recipe is a candidate when the bags allow a craft of it, its requirements
 -- are met, every material is priced and it gains money in at least one of the two views: sold to a vendor, or sold at the auction house (less its
 -- cut), either way minus what the materials cost now. Candidates compete when they share a material that is not a vendor supply (the meat, not the
@@ -358,7 +397,7 @@ end
 function C.Conflict(prof, ah)
     local sold = F.db and type(F.db.vendorBuy) == "table" and F.db.vendorBuy or {}
     local entries = {}
-    for _, row in ipairs(F.BuildRows(prof) or {}) do
+    for _, row in ipairs(Rows(prof, "make", CanStart)) do
         local ev = row.ev
         if not row.unknown and F.Table(row.recipe) and F.Table(row.recipe.r) and F.Table(ev) and ev.complete == true and F.Number(ev.cost) then
             local crafts = C.Crafts(row.recipe)
@@ -476,7 +515,7 @@ end
 local function RowTip(row)
     if type(GameTooltip) ~= "table" then return end
     local S, entry = F.Style, row.entry
-    GameTooltip:SetOwner(row, "ANCHOR_RIGHT")
+    if not F.TipOwner(row, "ANCHOR_RIGHT") then return end
     GameTooltip:ClearLines()
     S.StartRules()
     S.Title(GameTooltip, entry.name)
@@ -629,13 +668,13 @@ function C.ToggleChooser(group, anchor, onPick, holder)
     C.PaintChooser(flyout)
 end
 
-local function Tip(button)
+local function DrawTip(button)
     if type(GameTooltip) ~= "table" then return end
     local S = F.Style   -- the palette every Profession Profit tooltip uses (Style.lua), not colours of its own
     local prof = C.WindowProfession()
     local shift = type(IsShiftKeyDown) == "function" and IsShiftKeyDown() == true
     local best, any, skipped, makeable = C.Best(prof or "cooking", shift)
-    GameTooltip:SetOwner(button, "ANCHOR_RIGHT")
+    if not F.TipOwner(button, "ANCHOR_RIGHT") then return end
     GameTooltip:ClearLines()
     S.StartRules()
     S.Title(GameTooltip, shift and "Create All (AH)" or "Create All")
@@ -674,7 +713,7 @@ local function Tip(button)
         for index, short in ipairs(shortages) do
             if index > 3 then GameTooltip:AddLine("...", S.DIM[1], S.DIM[2], S.DIM[3]); break end
             if index > 1 or #listed > 0 then S.Rule(GameTooltip) end
-            GameTooltip:AddLine(S.Paint(S.GOLDCODE, "Craft: ") .. S.ItemQty(short.out, short.name, short.crafts, S.SAND), 1, 1, 1)
+            GameTooltip:AddLine(S.Paint(S.GOLDCODE, "Craft: ") .. S.ItemQty(short.out, short.name, short.more or short.crafts, S.SAND), 1, 1, 1)
             for _, m in ipairs(short.missing) do
                 GameTooltip:AddLine(S.Paint(S.RED, "Missing:") .. " " .. S.ItemQty(m.id, F.ItemMeta(m.id).name or ("Item " .. m.id), m.need, S.SAGE), 1, 1, 1)
             end
@@ -702,6 +741,8 @@ local function Tip(button)
     GameTooltip:Show()
     S.FitRules(GameTooltip)
 end
+
+local function Tip(button) Memoised(DrawTip, button) end   -- (the plan, the search and the shortages below share their rows)
 
 -- Where the window's own Create All / quantity box / Create row is, as a height above the window's bottom edge, and how tall its
 -- buttons are (nil when the window does not say): the "+" is put on that row, outside the window's right edge.
@@ -790,5 +831,14 @@ function C.Refresh()
             F.UI.W.SetReady(button, ready)
             if C.flyout and C.flyout:IsShown() and not C.Conflict(prof) then C.HideChooser() end   -- (the bags changed: nothing left to choose)
         end
+    end
+end
+
+-- The entry points that ask for rows more than once work them out once per call (Memoised above): the once-a-second check and the bag-change refresh, the
+-- click, and the plans a caller asks for (the vendor "+" and the tests call these too).
+do
+    for _, name in ipairs({ "Best", "Plan", "Conflict", "Shortages", "Click", "Refresh" }) do
+        local impl = C[name]
+        C[name] = function(...) return Memoised(impl, ...) end
     end
 end

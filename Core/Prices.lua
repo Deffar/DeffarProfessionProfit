@@ -2,7 +2,7 @@
 -- internals) or TradeSkillMaster (its public TSM_API price sources). One answer for the rest of the addon: F.Prices.Price(id) in copper or nil,
 -- F.Prices.Age(id) in days or nil, and which features the chosen addon can serve.
 --
--- TSM, read from the installed TradeSkillMaster 4.15.9 and checked in game by the human (2026-11-26; plans/addons/TSM-integration.md):
+-- TSM, read from the installed TradeSkillMaster 4.15.9 and checked in game (2026-11-26; plans/addons/TSM-integration.md):
 --   * TSM_API.GetCustomPriceValue(source, "i:<itemID>") gives a price. DBMinBuyout was 26, 114 and 300 where Auctionator had 28, 114 and 320
 --     (Linen Cloth, Strange Dust, Buzzard Wing). The data is the TSM Desktop App's download (AppHelper addon) loaded at login, about an hour old,
 --     so there is no price age to read (TSM shows "46 min ago" in its own tooltip only).
@@ -27,7 +27,7 @@ function P.TSMLoaded()
 end
 
 -- The addon the prices come from first: "auctionator", "tsm" or nil. db.ahAddon is "auto" (TSM when it is loaded: someone who runs TSM uses it as
--- the main auction addon and Auctionator is the extra source; human decision 2026-11-26), "tsm" or "auctionator"; a choice that is not loaded
+-- the main auction addon and Auctionator is the extra source), "tsm" or "auctionator"; a choice that is not loaded
 -- falls back to the other one. The other addon, when loaded, is the backup for an item the first one has no price for (P.Lookup).
 function P.Addon()
     local choice = F.db and F.db.ahAddon
@@ -67,10 +67,48 @@ function P.TSMPrice(id)
     for _, source in ipairs(P.TSM_SOURCES) do   -- (a source the user has no data for, or does not have: the next one)
         if source ~= first then
             price = TSMValue(source, id)
-            if price then return price end
+            if price then
+                P.fallbacks = P.fallbacks or {}
+                P.fallbacks[source] = true   -- (the line under the list says which sources priced something: UI.lua)
+                return price
+            end
         end
     end
     return nil
+end
+
+-- A number from a TSM value source (not money): TSM's evaluator rounds its answer to a whole number and refuses 0, so the source is asked for times 1000
+-- and divided here, the way TSM's own tooltip and crafting code read the sale rate (Tooltip\Internal\AuctionDB.lua, Crafting.lua SaleRateVirtualField).
+-- nil when TSM is not loaded, has no data for the item, or the figure is 0.
+local function TSMNumber(source, id)
+    if not (P.TSMLoaded() and F.Integer(id, 1, 2147483647)) then return nil end
+    local ok, value = pcall(_G.TSM_API.GetCustomPriceValue, "1000*" .. source, "i:" .. tostring(id))
+    if ok and F.Number(value) and value >= 1 then return value / 1000 end
+    return nil
+end
+
+-- The region's sold a day and sale rate of an item (TSM's DBRegionSoldPerDay and DBRegionSaleRate, both nil without data): the Sold/day and Sale % columns.
+-- Read in game 2026-12-08 for Linen Cloth: 0.932 and 12609.494 (TSM's own label is "Region Avg Daily Sold"; its files do not say whether that is one realm's average or the region's total, and daily Briny Seafood Stew sales exceeded the 252 shown: a way to rank items, not a count for the realm).
+function P.TSMDemand(id)
+    return TSMNumber("DBRegionSoldPerDay", id), TSMNumber("DBRegionSaleRate", id)
+end
+
+-- What only TSM knows about an item, for the T button's hover (Auctionator has none of it): { sold = region average sold a day, rate = region sale rate
+-- (TSM shows it as a decimal), avg = region average price in copper, alts = held by the other characters (bags, bank, mail), posted = on the auction house
+-- (this character and the others) }. A field TSM has no figure for is nil; nil when TSM is not loaded.
+function P.TSMExtras(id)
+    if not (P.TSMLoaded() and F.Integer(id, 1, 2147483647)) then return nil end
+    local extras = { sold = TSMNumber("DBRegionSoldPerDay", id), rate = TSMNumber("DBRegionSaleRate", id), avg = TSMValue("DBRegionMarketAvg", id) }
+    local api = _G.TSM_API
+    if type(api.GetPlayerTotals) == "function" then
+        local ok, _, alts, posted, altPosted = pcall(api.GetPlayerTotals, "i:" .. tostring(id))
+        if ok then
+            if F.Number(alts) and alts > 0 then extras.alts = alts end
+            local total = (F.Number(posted) and posted or 0) + (F.Number(altPosted) and altPosted or 0)
+            if total > 0 then extras.posted = total end
+        end
+    end
+    return extras
 end
 
 -- TSM's disenchant value of a gear item (what its disenchant results are worth, before the auction house cut); nil when it has none.
@@ -123,7 +161,7 @@ function P.TSMAuctionVisible()
     return ok and visible == true
 end
 
--- TSM's Browse search box, typed into by the T button (the experiment of 2026-11-26, human request: "as few steps as possible, as with Auctionator").
+-- TSM's Browse search box, typed into by the T button.
 -- TSM has no search API, so this goes through its frames, which is fragile and written to fail quietly (the caller falls back to linking the item):
 --   * its Browse search page has an input (LibTSMUI BaseInput: an EditBox in a frame that also holds a FontString with the hint "Search the auction house",
 --     App\AuctionUI\Shopping.lua); typing there is a SetText, then its own OnTextChanged (with userInput = true, which TSM requires) and OnEnterPressed
@@ -156,7 +194,7 @@ local function HasText(frame, wanted, partial)
 end
 
 -- How far up from an EditBox its hint text is: 0 the box itself, 1 its parent frame, 2 and 3 further up; nil when none holds it. TSM's input keeps the
--- hint in the frame that wraps the box, which the first version of this looked at only (the human found T worked only after a search: on the landing
+-- hint in the frame that wraps the box, which the first version of this looked at only (T worked only after a search: on the landing
 -- page the box was not recognised).
 local function HintLevel(frame)
     local node = frame
@@ -224,7 +262,7 @@ function P.TSMTypeAndSearch(text)
     return ok1 and ok2, (ok1 and ok2) and nil or "error"
 end
 
--- Switching between TSM's auction window and the game's own, for the A and T buttons (human report: with both addons loaded, [A] made its list behind
+-- Switching between TSM's auction window and the game's own, for the A and T buttons (with both addons loaded, [A] made its list behind
 -- TSM's window and the results could not be seen). TSM adds a tab "TSM_AH_TAB" to the auction house frame with LibAHTab (App\AuctionUI\Core.lua,
 -- LibTSMWoW\Source\API\AuctionHouse.lua AddTab) whose click shows its window, and its window has a "WoW UI" button (LibTSMUI ApplicationFrame) that shows the
 -- game's. Both are clicked here the way the player would; each says whether a click was sent.

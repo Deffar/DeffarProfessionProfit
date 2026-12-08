@@ -97,7 +97,7 @@ function W.Pulse(point)
 end
 
 -- Brings the pin into view on the open world map. PanAndZoomTo zooms in a step at EVERY call, so a player who pressed the Ctrl-click again and again
--- ended with the pin outside the zoomed map (human report 2026-11-29): the first call on a map zooms and pans, later ones on the same map (until the
+-- ended with the pin outside the zoomed map (observed 2026-11-29): the first call on a map zooms and pans, later ones on the same map (until the
 -- map is closed) only pan. The zoom is not read back from the map, so a map the player zoomed by hand is panned to the pin and left at that zoom.
 function W.Show(frame, point)
     local x, y = point.x / 100, point.y / 100
@@ -119,6 +119,58 @@ function W.Show(frame, point)
     end
 end
 
+-- The pin takes itself away when the player arrives: once a second, while a pin of ours is up, the distance to it is
+-- read on the continent grid (MaterialVendors.lua WorldPos / Player, the same yards as the nearest-vendor line). A pin put down while the player stands
+-- within CLEAR_YARDS stays until the player has been farther away and comes back (pinning a vendor to see where it is must not wipe it a second
+-- later). Only the pin this addon set is watched and only while it is still the user waypoint: a pin the player moved or replaced is left alone, and
+-- with no position (an instance, a map the client gives none for) nothing is ever removed. The pin watched is saved (F.db.pinWatch) so a /reload keeps watching.
+W.CLEAR_YARDS = 20
+W.CHECK_SECONDS = 1
+
+local function DistanceTo(point)
+    local vendors = F.MatVendors
+    if not (vendors and vendors.Player and vendors.WorldPos) then return nil end
+    local _, mine = vendors.Player()
+    local continent, x, y = vendors.WorldPos(point.map, point.x / 100, point.y / 100)
+    if not (mine and continent and mine[1] == continent) then return nil end
+    return math.sqrt((x - mine[2]) ^ 2 + (y - mine[3]) ^ 2)
+end
+
+function W.Unwatch()
+    if W.ticker and F.Has(W.ticker, "Cancel") then W.ticker:Cancel() end
+    W.ticker, W.watching = nil, nil
+    if F.Table(F.db) then F.db.pinWatch = nil end
+end
+
+-- One look: returns true when the pin was taken away.
+function W.Check()
+    local point = W.watching
+    if not point then return false end
+    if not W.Pinned(point) then W.Unwatch(); return false end
+    local distance = DistanceTo(point)
+    if not distance then return false end
+    if distance > W.CLEAR_YARDS then point.armed = true; return false end
+    if not point.armed then return false end
+    if F.Has(_G.C_Map, "ClearUserWaypoint") then _G.C_Map.ClearUserWaypoint() end
+    W.Unwatch()
+    return true
+end
+
+function W.Watch(point)
+    W.Unwatch()
+    if not (F.Number(point.map) and F.Number(point.x) and F.Number(point.y)) then return end
+    W.watching = { map = point.map, x = point.x, y = point.y }
+    if F.Table(F.db) then F.db.pinWatch = { map = point.map, x = point.x, y = point.y } end
+    if F.Has(_G.C_Timer, "NewTicker") then W.ticker = _G.C_Timer.NewTicker(W.CHECK_SECONDS, W.Check) end
+end
+
+-- After a /reload: the pin saved as ours is watched again when it is still the user waypoint (it counts as armed only once the player is away).
+function W.Resume()
+    local saved = F.Table(F.db) and F.db.pinWatch
+    if not (F.Table(saved) and F.Number(saved.map) and F.Number(saved.x) and F.Number(saved.y)) then return end
+    if W.Pinned({ map = saved.map, x = saved.x, y = saved.y }) then W.Watch(saved) else F.db.pinWatch = nil end
+end
+
 -- Pins the point, or takes the pin away when it is already there. Returns "set" or "cleared", or nil and why ("api": the client lacks a call,
 -- "map": that map takes no pin).
 function W.Toggle(point)
@@ -129,6 +181,7 @@ function W.Toggle(point)
     end
     if W.Pinned(point) and F.Has(map, "ClearUserWaypoint") then
         map.ClearUserWaypoint()
+        W.Unwatch()
         return "cleared"
     end
     if not map.CanSetUserWaypointOnMap(point.map) then return nil, "map" end
@@ -148,5 +201,6 @@ function W.Toggle(point)
             end)
         end
     end
+    W.Watch(point)
     return "set"
 end

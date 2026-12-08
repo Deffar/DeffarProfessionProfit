@@ -27,7 +27,8 @@ local DEFAULTS = { version = 1, sort = "profit", sortDesc = true,
     ownedFree = false, profitOnly = false, showAH = false, odds = 90, margin = 10 }
 local LUCK_SORT_KEYS = { item = true, c = true, x = true, exp = true, real = true, luck = true, spent = true,
     gained = true, profit = true, hour = true }   -- the /dpp luck column headings (LuckUI.lua)
-local SORT_KEYS = { name = true, mats = true, vendor = true, ah = true, profit = true, margin = true, odds = true, rank = true, stat = true, hour = true, level = true }
+local SORT_KEYS = { name = true, mats = true, vendor = true, ah = true, profit = true, margin = true, odds = true, rank = true, stat = true, hour = true, level = true,
+    tier = true, vprofit = true, vhour = true, aprofit = true, ahour = true, sold = true, rate = true }   -- (the Tier column, Compare's four, and the TSM view's two: a saved sort by them must survive a reload)
 
 ---------------------------------------------------------------------------
 -- Saved settings
@@ -40,7 +41,7 @@ local function Initialize()
         -- Saved by a newer version of this addon: defaults in memory, never overwrite it.
         F.readOnly = true
         F.db = { version = DEFAULTS.version, sort = DEFAULTS.sort, sortDesc = true,
-            ownedFree = false, profitOnly = false, marginOnly = true, minProfitCopper = 100, minOdds = 30, maxAge = 1, showAH = false, sellAH = false, odds = DEFAULTS.odds, margin = DEFAULTS.margin, autoQuantity = true, bagReserve = 2, autoSearch = true, vendorBuy = {}, chars = {}, luck = {}, bought = {}, items = {} }
+            ownedFree = false, profitOnly = false, marginOnly = true, minProfitCopper = 100, minOdds = 30, maxAge = 1, showAH = false, sellAH = false, compare = false, hideDear = false, odds = DEFAULTS.odds, margin = DEFAULTS.margin, autoQuantity = true, bagReserve = 2, autoSearch = true, vendorBuy = {}, chars = {}, luck = {}, bought = {}, items = {} }
     else
         if type(saved) ~= "table" then saved = {} end
         _G.DeffarProfessionProfitDB = saved
@@ -67,13 +68,22 @@ local function Initialize()
         if not F.Integer(saved.deQuality, 2, 4) then saved.deQuality = nil end   -- the Enchanting tab's Quality and Level dropdowns, kept between sessions
         if not (type(saved.deRange) == "string" and saved.deRange:match("^%d+%-%d+$")) then saved.deRange = nil end
         if type(saved.sellAH) ~= "boolean" then saved.sellAH = false end   -- profit from selling at the auction house instead of to a vendor
+        -- the settings window's TSM page: the least sold a day and sale % a food needs to stay listed (0 = no limit); tsmColours / tsmColumns are on unless false
+        if type(saved.tsmMinSold) ~= "number" or saved.tsmMinSold ~= saved.tsmMinSold or saved.tsmMinSold < 0 or saved.tsmMinSold > 999999 then saved.tsmMinSold = 0 end
+        if type(saved.tsmMinRate) ~= "number" or saved.tsmMinRate ~= saved.tsmMinRate or saved.tsmMinRate < 0 or saved.tsmMinRate > 100 then saved.tsmMinRate = 0 end
+        if saved.tsmColours ~= nil and type(saved.tsmColours) ~= "boolean" then saved.tsmColours = nil end
+        if saved.tsmColumns ~= nil and type(saved.tsmColumns) ~= "boolean" then saved.tsmColumns = nil end
+        if type(saved.hideDear) ~= "boolean" then saved.hideDear = false end   -- Cooking: hide a food much dearer than another with the same buff (UI.lua DearFoods)
+        if type(saved.compare) ~= "boolean" then saved.compare = false end   -- the vendor profit and the AH profit side by side (UI.lua Comparing)
         if type(saved.sellDE) ~= "boolean" then saved.sellDE = false end   -- profit from disenchanting the result (needs Enchanting)
         if saved.sellAH and saved.sellDE then saved.sellDE = false end    -- one basis at a time
+        if type(saved.hideCampCrafts) ~= "boolean" then saved.hideCampCrafts = false end   -- the settings window's "Hide camp crafts": the recipes that build a camp station
         if type(saved.hideTransmutes) ~= "boolean" then saved.hideTransmutes = false end   -- the gear window's "Hide transmutes" (Settings\Settings.lua)
         for tier = 1, 3 do   -- its "Show T1 / T2 / T3 recipes" (Professions\Stations.lua)
             if type(saved["showTier" .. tier]) ~= "boolean" then saved["showTier" .. tier] = true end
         end
         if type(saved.recipeTier) ~= "table" then saved.recipeTier = {} end   -- recipe ID -> camp tier 1-3, for every recipe a profession window listed
+        if type(saved.hoverTips) ~= "boolean" then saved.hoverTips = true end   -- the settings window's Display > Tooltips > Hover tips
         if type(saved.showTierColumn) ~= "boolean" then saved.showTierColumn = true end   -- the settings window's Display > Columns > Tier
         if type(saved.settingsOpen) ~= "table" then saved.settingsOpen = {} end   -- the settings window's sections left open: title -> true
         if type(saved.recipeNeeds) ~= "table" then saved.recipeNeeds = {} end   -- recipe ID -> the tier 2 / 3 station names it needs, for the Tier column tooltip
@@ -101,6 +111,9 @@ local function Initialize()
         if not (F.Number(saved.left) and F.Number(saved.top)) then saved.left, saved.top = nil, nil end
         if not F.Number(saved.minimapAngle) then saved.minimapAngle = nil end   -- the minimap button's place, in degrees (Minimap.lua)
         if type(saved.minimapHidden) ~= "boolean" then saved.minimapHidden = false end
+        if type(saved.showWhatsNew) ~= "boolean" then saved.showWhatsNew = true end   -- the "what's new" popup after an update (Settings\WhatsNew.lua); "Never show again" turns it off
+        if saved.whatsNewSeen ~= nil and not (type(saved.whatsNewSeen) == "string" and #saved.whatsNewSeen <= 20) then saved.whatsNewSeen = nil end   -- the version whose notes were shown
+        if type(saved.printCraftTime) ~= "boolean" then saved.printCraftTime = true end   -- the "Craft time: ..." chat line after a Create All batch (the settings window's Messages)
         if type(saved.vendorBuy) ~= "table" then saved.vendorBuy = {} end
         if type(saved.recipeSeen) ~= "table" then saved.recipeSeen = {} end   -- each recipe as last read from the game: a hotfix to one is reported (Data.lua F.RecipeChanges)
         if type(saved.chars) ~= "table" then saved.chars = {} end
@@ -111,13 +124,16 @@ local function Initialize()
         if saved.luckScope ~= "char" and saved.luckScope ~= "life" then saved.luckScope = "session" end
         if not (F.Number(saved.luckLeft) and F.Number(saved.luckTop)) then saved.luckLeft, saved.luckTop = nil, nil end
         F.db = saved
+        F.SanitizeRecipes(saved)   -- (a saved recipe no build can price is dropped: the profession window saves it again)
     end
     F.loaded = true
     F.Bought.Snapshot()   -- the purse now is the starting point for the auction-house cost tracking
     F.HookCrafts()        -- Create All prints how long the batch takes (Data.lua)
     F.Sales.Hook()        -- postings and the mail of sold auctions feed the AH sales tab (Sales.lua)
     F.Minimap.Create()    -- the button on the minimap (Minimap.lua)
+    F.Waypoint.Resume()   -- a map pin of ours still up is watched again: it goes when the player arrives (Waypoint.lua)
     F.Cooldowns.Start()   -- "[item] is ready!" in chat when Transmute, Mooncloth or the Salt Shaker can be used (Cooldowns.lua)
+    F.WhatsNew.Schedule() -- the "what's new" popup, once after an update (Settings\WhatsNew.lua)
 end
 
 ---------------------------------------------------------------------------
@@ -334,7 +350,7 @@ driver:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4)
     end   -- (the Enchanting list is not rebuilt by itself: the Refresh button does it)
     if event == F.Bought.EVENT then OnAuctionPurchase(arg1, arg2); return end
     if event == "COMMODITY_SEARCH_RESULTS_UPDATED" then F.OnCommoditySearch(arg1); return end
-    if event == "COMMODITY_PRICE_UPDATED" then F.Bought.OnQuote(arg1, arg2); return end   -- (only traced, nothing uses it: Bought.lua "The quote trace")
+    if event == "COMMODITY_PRICE_UPDATED" then F.Bought.OnQuote(arg1, arg2); return end   -- (the exact price of a purchase: Bought.lua "The quote trace")
     -- the vendor "+" button (Vendor.lua): open/closed state at once, the button itself a moment later
     if event == "MERCHANT_SHOW" then F.Vendor.OnMerchantShow()
     elseif event == "MERCHANT_CLOSED" then F.Vendor.OnMerchantClosed(); return
@@ -402,6 +418,8 @@ local function Status()
     F.Print("Create All time: hook " .. (F.crafts.hooked and "installed" or "NOT installed (no C_TradeSkillUI.CraftRecipe)") .. ", "
         .. F.crafts.seen .. " craft request(s) seen" .. (last and (", the last for recipe " .. last.id .. " x" .. last.casts) or "") .. ".")
     F.Print(F.Sales.StatusText())
+    F.Print("Row builds (what a hover, a click or the once-a-second check of the + buttons works out): " .. F.perf.builds .. " so far"
+        .. (F.perf.builds > 0 and string.format(", %.1f ms on average, %.1f ms the longest", F.perf.ms / F.perf.builds, F.perf.max) or " (no timer on this client, or none yet)") .. ".")
     local de = F.Luck.de
     F.Print(string.format("Disenchants: %d cast(s) started, %d finished (%d with no start seen), %d counted; the item named by the cast %d time(s), found from the bags %d time(s), from the bags alone %d time(s), %d time(s) more than one kind of gear had left; %d loot line(s) seen after one, %d Enchanting material(s) counted (%d from before the cast ended).",
         de.casts, de.done, de.noTarget, de.counted, de.byName, de.byBags, de.fromBags or 0, de.ambiguous or 0, de.lines, de.attributed, de.early))
@@ -446,7 +464,8 @@ local function Status()
     for reason, n in pairs(F.Bought.skipped) do lost[#lost + 1] = reason .. " " .. n end
     table.sort(lost)
     F.Print("Gear purchases: " .. F.Bought.gearSeen .. " bid(s) seen this session, " .. F.Bought.gearRecorded .. " purchase(s) recorded.")
-    F.Print("Auction purchases: " .. F.Bought.seen .. " commodity purchase(s) seen this session, "
+    F.Print("Auction purchases: " .. F.Bought.seen .. " commodity purchase(s) seen this session ("
+        .. F.Bought.exactCount .. " charged the game's quoted price, " .. F.Bought.estimatedCount .. " from the purse drop), "
         .. Count(F.db.bought) .. " material(s) with a tracked price"
         .. (#lost > 0 and (", not used: " .. table.concat(lost, ", ")) or "") .. ".")
     F.Print("Create All + button: " .. (F.Craft.button and "created on the profession window" or
@@ -476,6 +495,7 @@ local function Help()
     print("  /dpp rank auto|0-5 - the Master Chef rank to use (auto reads it from the game)")
     print("  /dpp odds 50-99 - the chance of finishing ahead that [A]'s price limits aim for (now " .. F.db.odds .. "%)")
     print("  /dpp buy <crafts>|max - how many crafts [A] buys for (now " .. (F.db.buyCrafts and (F.db.buyCrafts .. " crafts") or "as many as your budget allows") .. ")")
+    print("  /dpp new - what is new in this version")
     print("  /dpp bags 0-20 - the bag slots the vendor + button keeps free (now " .. (F.db.bagReserve or 2) .. ")")
     print("  /dpp autosearch on|off - [A] opens Auctionator's Shopping tab and searches the new list (now " .. (F.db.autoSearch ~= false and "on" or "off") .. ")")
     print("  /dpp autoqty on|off - lower Auctionator's buy quantity to the units under the price limit (now " .. (F.db.autoQuantity ~= false and "on" or "off") .. ")")
@@ -684,6 +704,8 @@ SlashCmdList.DEFFARPROFESSIONPROFIT = function(message)
             F.Print("not disenchantable, hidden from the Enchanting list: " .. (#names > 0 and table.concat(names, ", ") or "none")
                 .. ". Add one with /dpp nodisenchant [shift-click the item], or Ctrl-click a row.")
         end
+    elseif command == "new" or command == "whatsnew" then   -- the notes of the newest version, whether or not they were shown before
+        if not F.WhatsNew.Show() then F.Print("nothing new to show.") end
     elseif command == "minimap" then
         local on = F.Minimap.Toggle(argument == "on" and true or argument == "off" and false or nil)
         F.Print("the minimap button is now " .. (on and "shown." or "hidden.") .. (on and not F.Minimap.button and " (this client has no minimap to put it on.)" or ""))

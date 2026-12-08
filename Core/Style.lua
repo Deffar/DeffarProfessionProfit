@@ -25,7 +25,7 @@ S.GREEN, S.RED = "|cff59e659", "|cffff6666"
 S.GOLDCODE = "|cffffd100"   -- the title gold as a colour code (the "Craft:" label of the "+" tooltips)   -- the + and - of a profit; also "you have it" and "something is missing"
 
 -- The ring that closes in on a map pin (Waypoint.lua): the picture is ring.tga (tools/make_dpp_ring.py, the title gold). It starts as the installed
--- Dungeon Master addon's ring does (2.0.3: 3 times its size, shrinking to 0.8, fading in then out) but 25% slower (human request 2026-11-27),
+-- Dungeon Master addon's ring does (2.0.3: 3 times its size, shrinking to 0.8, fading in then out) but 25% slower,
 -- and repeats 3 times. SIZE is its share of the map's larger side. Under the ring, the four small golden-brown triangles of triangles.tga (north,
 -- east, south, west; another picture, so they stay brown) turn clockwise DEGREES (a quarter of the circle) during each pulse.
 S.PULSE = { TEXTURE = "Interface\\AddOns\\DeffarProfessionProfit\\ring", TRIANGLES = "Interface\\AddOns\\DeffarProfessionProfit\\triangles",
@@ -105,6 +105,18 @@ function S.FitRules(tip)
         if type(line) == "table" then line:SetText(S.Paint(S.GREYTEXT, string.rep("_", count))) end
     end
     tip:Show()
+end
+
+-- The general backgrounds of the main and the luck window: the window, the strip the profession tabs sit on, and the two shades the rows alternate between. DPP's own neutral black, or TSM's teal-black
+-- (sampled from TSM's window in a screenshot: window #0e1313, table body #090e0e) while TSM is the price source, so the window says whose prices it shows
+-- Only the general background colours change. Buttons, boxes, borders, tabs and accents keep DPP's look.
+S.BACKGROUNDS = {
+    default = { window = { 0, 0, 0, 0.92 }, tabBar = { 0.035, 0.035, 0.04, 1 }, row = { 0.035, 0.035, 0.04, 0.9 }, rowAlt = { 0.065, 0.065, 0.073, 1 } },
+    tsm = { window = { 0.055, 0.075, 0.075, 1 }, tabBar = { 0.055, 0.075, 0.075, 1 }, row = { 0.035, 0.055, 0.055, 0.95 }, rowAlt = { 0.055, 0.075, 0.075, 1 } },
+}
+function S.Background()
+    local tsm = F.Prices and F.Prices.Addon and F.Prices.Addon() == "tsm" and not (F.db and F.db.tsmColours == false)   -- (the settings window's TSM page can switch the colours off)
+    return S.BACKGROUNDS[tsm and "tsm" or "default"]
 end
 
 -- The click lines of a tooltip ("Click: Open recipe"): the hint blue, one short line each.

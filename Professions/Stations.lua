@@ -35,6 +35,19 @@ local function TierOfName(name)
 end
 S.TierOfName = TierOfName
 
+-- Whether a recipe is the craft of a camp station itself (a Campfire, a Journeyman Campfire, an Iron Oven, an Anvil: what the settings window's "Hide camp
+-- crafts" leaves out). The catalog's blueprint recipes (the row's `blueprint`), and any recipe named like a station in S.TIER, or ending in one ("Journeyman
+-- Campfire"; at least 5 letters, so a short word does not catch a food).
+function S.IsCraft(row)
+    if row.blueprint then return true end
+    local name = tostring(row.name or (row.recipe and row.recipe.name) or ""):lower()
+    if S.TIER[name] then return true end
+    for station in pairs(S.TIER) do
+        if #station >= 5 and #name > #station and name:sub(-#station - 1) == " " .. station then return true end
+    end
+    return false
+end
+
 -- The requirement names of a recipe now ({} when the client gives none).
 local function Names(api, recipeID)
     local names = {}
@@ -81,7 +94,7 @@ function S.Scan()
                 entry.count = entry.count + 1
             end
             local tier = TierOfNames(names)
-            if tier > (kept[id] or 1) or kept[id] == nil then kept[id] = tier end
+            if not F.Number(kept[id]) or tier > kept[id] then kept[id] = tier end   -- (a saved tier that is not a number is replaced)
             -- what the recipe needs, as the game names it (the Tier column's tooltip); a reading that lists less than an earlier one does not replace it
             if #names > 0 and tier >= kept[id] and F.Table(F.db.recipeNeeds) then F.db.recipeNeeds[id] = table.concat(names, ", ") end
         end

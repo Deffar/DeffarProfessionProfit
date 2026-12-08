@@ -54,7 +54,7 @@ end
 local function Tip(self)
     if type(GameTooltip) ~= "table" then return end
     local S = F.Style
-    GameTooltip:SetOwner(self, "ANCHOR_LEFT")
+    if not F.TipOwner(self, "ANCHOR_LEFT") then return end
     GameTooltip:ClearLines()
     S.Title(GameTooltip, "Deffar Profession Profit")
     S.Line(GameTooltip, "Left-click", "Open")

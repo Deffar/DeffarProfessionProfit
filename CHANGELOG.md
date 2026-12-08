@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.51.0
+
+### Additions
+- **Compare:** tick Compare in the Value row to see the vendor profit and the AH profit, each with its gold per hour, side by side. Both are sortable. Margin and Needs follow Sell at AH, and Profitable only keeps a recipe that pays either way.
+- **TSM view:** when TSM is the price source the list gets **Sold/day** and **Sale %** columns (sortable), the windows take TSM's teal-black look, and the hover of the T or A button shows the sale rate, the region average price and what your alts hold or have posted.
+- **Two-column sort:** click a heading, then Shift-click another. Both are ranked together, the first one counting double.
+- **Hide same buffs (Cooking):** hides a food that is over 10% dearer than another with the same buff and amount.
+- **Settings:** a **TSM** page (least sold a day, least sale %, the TSM price source as a dropdown, the two columns and the colours, all greyed out unless TSM is the price source), **Hide camp crafts**, **Bag slots kept free**, **Prices come from** (Auto, Auctionator or TSM), **Show minimap button**, **Craft time message**, **Hover tips** and **What's new after an update**.
+- **What's new popup:** a short list of what changed, shown once per version for the whole account. It has a **Never show again** box, and `/dpp new` shows it any time.
+
+### Changes
+- **Leatherworking** lists every recipe, whether or not a vendor buys the result (the Mystic Armor Kits), and the profession window no longer lags with it open.
+- **Vendor "+" and Create All "+"** work out their plans once per click, so hovering or clicking no longer freezes the game.
+- **The Luck window's number columns** keep a steady width instead of moving as the numbers change.
+- **A Salt Shaker kept in the bank** is read from its bank slot.
+- **The Profit/hr hover** says how many crafts per hour the figure assumes.
+- **The X that closes a window** is earthy red, in this addon and in Deffar Craftsman's Writ.
+- **Map pins** go when you arrive, and the Create All shortage list shows only the extra crafts.
+
+### Fixed
+- Auction house purchases are charged the price the game quoted.
+- A saved sort by the Tier, Compare, Sold/day or Sale % column is kept after a reload.
+- Fillius Fizzlespinner is no longer listed as selling Crystal Vial.
+
 ## 0.50.0
 
 ### Additions

@@ -60,34 +60,40 @@ function C.Evaluate(recipe, rank, env, opts)
     out.yield = (qMin + qMax) / 2
 
     for _, reagent in ipairs(recipe.r or {}) do
-        local qty = tonumber(reagent.qty) or 1
-        local line = { qty = qty, ids = reagent.ids }
-        local ids = reagent.ids or {}
-        line.id = ids[1]
-        if opts and opts.ownedFree then
-            for _, id in ipairs(ids) do
-                if (env.owned(id) or 0) >= qty then
-                    line.id, line.free = id, true
-                    break
+        local qty = type(reagent) == "table" and (reagent.qty == nil and 1 or tonumber(reagent.qty)) or nil
+        if not (IsNumber(qty) and qty > 0 and type(reagent.ids) == "table") then
+            -- a malformed slot (no table, no ids, a quantity that is not a positive number): never priced, never a negative cost
+            out.missing = out.missing + 1
+            out.reagents[#out.reagents + 1] = { qty = IsNumber(qty) and qty or 0, ids = {} }
+        else
+            local line = { qty = qty, ids = reagent.ids }
+            local ids = reagent.ids
+            line.id = ids[1]
+            if opts and opts.ownedFree then
+                for _, id in ipairs(ids) do
+                    if (env.owned(id) or 0) >= qty then
+                        line.id, line.free = id, true
+                        break
+                    end
                 end
             end
-        end
-        if not line.free then
-            local best
-            for _, id in ipairs(ids) do
-                local unit = env.unitCost(id)
-                if unit and (not best or unit < best) then best, line.id = unit, id end
-            end
-            if best then
-                line.unit, line.total = best, best * qty
-                out.cost = out.cost + line.total
+            if not line.free then
+                local best
+                for _, id in ipairs(ids) do
+                    local unit = env.unitCost(id)
+                    if unit and (not best or unit < best) then best, line.id = unit, id end
+                end
+                if best then
+                    line.unit, line.total = best, best * qty
+                    out.cost = out.cost + line.total
+                else
+                    out.missing = out.missing + 1
+                end
             else
-                out.missing = out.missing + 1
+                line.unit, line.total = 0, 0
             end
-        else
-            line.unit, line.total = 0, 0
+            out.reagents[#out.reagents + 1] = line
         end
-        out.reagents[#out.reagents + 1] = line
     end
     out.complete = out.missing == 0 and #out.reagents > 0
 
@@ -209,7 +215,7 @@ local function Setup(ev, opts)
             total = total + need * caps[entry.index]
         end
         -- what the other materials cost for `n` crafts, at today's price, less what is held: the budget is what the WHOLE run may cost, so the meat does
-        -- not leave nothing for the spices (human report 2026-11-27: it bought more meat than there was gold left to buy the vendor materials)
+        -- not leave nothing for the spices (observed 2026-11-27: it bought more meat than there was gold left to buy the vendor materials)
         for _, line in ipairs(others) do
             local need = math.max(0, math.ceil(n * line.qty - 1e-9) - (opts.owned(line.id) or 0))
             total = total + need * line.unit

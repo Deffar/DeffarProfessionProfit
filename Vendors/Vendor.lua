@@ -10,7 +10,7 @@
 -- the vendor's bundle size, within the stock, the gold held and the bag room (partial stacks, then free slots,
 -- always leaving /dpp bags free slots, default 2). A plain click is for every saved recipe of every profession (2026-12-01: not the tab the window was
 -- left on; it follows what the bags hold); Ctrl-click is for the recipe selected in the
--- open profession window alone (human, 2026-11-29: the plain click used to be limited to the selection).
+-- open profession window alone.
 --
 -- Buying follows the pattern of the installed ExtendedVendorForever (Restock.lua:216-310): one BuyMerchantItem
 -- (item index, number of ITEMS, a multiple of the bundle up to GetMerchantItemMaxStack) per batch, then wait for
@@ -101,7 +101,7 @@ local function BagReserve()
     return F.Integer(F.db and F.db.bagReserve, 0, 20) and F.db.bagReserve or 2
 end
 
--- Every saved recipe of the character, whatever the profession (human, 2026-12-01: holding Tender Crab Meat and Murloc Eyes at a vendor, the click
+-- Every saved recipe of the character, whatever the profession (holding Tender Crab Meat and Murloc Eyes at a vendor, the click
 -- said "Barbaric Belt needs Heavy Leather": it had planned for the tab the Profession Profit window was last left on, not for what is held).
 -- The plan follows the bags, so every profession's recipes are planned together; a material held for none of them buys nothing.
 local function AllRecipes(char)
@@ -112,8 +112,12 @@ local function AllRecipes(char)
     return pool
 end
 
--- The rows (prices worked out) of every profession the character has saved recipes for, each recipe once.
+-- The rows (prices worked out) of every profession the character has saved recipes for, each recipe once. Working the prices out of every saved recipe is the
+-- expensive part of a plan, and a hover or a click plans several times (the tooltip, the shared-material chooser and a plan for each recipe in it, each asking
+-- for the rows more than once): inside one such action (Memoised) they are worked out once. Never kept between actions: prices and bags change.
+local rowsMemo
 local function AllRows(char)
+    if rowsMemo and rowsMemo.char == char then return rowsMemo.rows end
     local rows, seen = {}, {}
     for _, key in ipairs(F.TABS) do
         local saved = F.RecipesOf(char, key)
@@ -123,7 +127,18 @@ local function AllRows(char)
             end
         end
     end
+    if rowsMemo then rowsMemo.char, rowsMemo.rows = char, rows end
     return rows
+end
+
+-- Runs fn(...) with AllRows worked out once; nested calls share the outer one's. An error still clears the memo.
+local function Memoised(fn, ...)
+    if rowsMemo then return fn(...) end
+    rowsMemo = {}
+    local ok, a, b, c = pcall(fn, ...)
+    rowsMemo = nil
+    if not ok then error(a, 0) end
+    return a, b, c
 end
 
 -- A material is a SUPPLY (something to top up to match the rest) when this vendor sells it or any vendor does (a vendor price has been saved
@@ -171,7 +186,7 @@ local function AHProfit(row)
     return (row.ahValue + row.ahValue / yield * chance) * (1 - F.AH_CUT) - ev.cost
 end
 
--- Recipes that compete for the same held material and want something this vendor sells (human request, 2026-12-03: Lean Venison against Savory Stag
+-- Recipes that compete for the same held material and want something this vendor sells (Lean Venison against Savory Stag
 -- Sliders, both made from the Stag Meat held, one wants Mild Spices and the other Hot Spice, and the plan always bought the one that earns most):
 -- a recipe is a candidate when it uses something sold here, the bags allow a craft of it, every material is priced and it earns something in at least
 -- one view (to a vendor, or at the auction house). Candidates limited by the same material compete. Returns the group with the most to earn,
@@ -226,7 +241,7 @@ function V.Conflict()
     return best
 end
 
--- Shift-click (human request, 2026-11-27): the "AH" plan. The normal plan (what the held materials allow), but only for the crafts that earn
+-- Shift-click: the "AH" plan. The normal plan (what the held materials allow), but only for the crafts that earn
 -- something when their result is sold at the auction house, and only ONE recipe per held material they compete for: Lean Venison takes 1 Stag Meat
 -- and 4 Mild Spices, Savory Stag Sliders 2 Stag Meat and 3 Hot Spice, so the same meat cannot be both and the one that earns most from the meat
 -- held is the one whose spice is bought. Recipes limited by different materials do not compete: each gets its spice.
@@ -236,8 +251,7 @@ end
 -- Returns { [recipe id] = recipe }, how many there are and the best profit per craft among them. `notes`, when given, collects one line per recipe
 -- that uses this vendor saying why it is in or out (/dpp vendorah).
 -- A food nobody buys from a vendor has the evaluation status "nosell" in the default (vendor price) mode although its materials are all priced
--- (Calc.Evaluate): it is kept here, because this plan values the result at the auction house whatever the Sell at AH box says (the human's
--- Savory Stag Sliders were left out by an "ok"-only test).
+-- (Calc.Evaluate): it is kept here, because this plan values the result at the auction house whatever the Sell at AH box says (Savory Stag Sliders were left out by an "ok"-only test).
 local function AHRecipes(offers, isSupply, notes)
     local byLimit = {}   -- limiting material id -> the best candidate so far: { id, recipe, profit, total, crafts }
     local ctx = F.CraftContext()
@@ -357,7 +371,7 @@ function V.Plan(ahMode, selectedOnly, prefer)
     end
     -- Recipes that use the same held material (two dishes from Raptor Eggs) compete for it: the egg is made into one of them. With the whole tab
     -- planned, supplies are bought only for the one that earns most from the material held (crafts x profit per craft, as the panel shows it);
-    -- the others give way, so a vendor is never emptied for a dish that loses money while a better one uses the same egg (human report
+    -- the others give way, so a vendor is never emptied for a dish that loses money while a better one uses the same egg (observed
     -- 2026-11-30: Tasty Raptor Bites, -93%, was bought for instead of Curiously Tasty Omelet). A recipe with no profit worked out is kept.
     local beaten = {}   -- [recipe id] = true: leaves the plan for a better recipe of the same material
     if not selected and not ahMode then
@@ -474,7 +488,7 @@ function V.Plan(ahMode, selectedOnly, prefer)
             end
             if usesHere and not taken then
                 if crafts == 0 and limiting then
-                    -- only a recipe the bags hold part of is named as missing a material (human, 2026-12-03: leather in the bank or the mail is not in
+                    -- only a recipe the bags hold part of is named as missing a material (leather in the bank or the mail is not in
                     -- the bags, and a list of every recipe it would make is noise): one with none of its materials in the bags is left out
                     if heldAny then blocked[#blocked + 1] = { recipe = recipe.name, material = F.ItemMeta(limiting).name or ("item " .. limiting) }
                     else unheld = unheld + 1 end
@@ -624,6 +638,14 @@ function V.Plan(ahMode, selectedOnly, prefer)
                     end
                 end
             end
+            -- units bought beyond what this group needed (a whole bundle) are left for the next group: they are not bought again
+            for id, wanted in pairs(group.items) do
+                local cand = byId[id]
+                if cand then
+                    local got = (adds[id] or 0) + (heldUsed[id] or 0)
+                    if got > wanted then cand.left = cand.left + (got - wanted) end
+                end
+            end
             local _, now = Fits(adds, spent)
             spent = now
             local named = false
@@ -712,8 +734,49 @@ end
 -- Buying
 ---------------------------------------------------------------------------
 
+-- The batch sent and not yet confirmed: what the bags show of it is recorded (paid for, never lost), whatever stopped the run.
+-- With `late` (a run stopped before the batch's deadline) what arrives AFTER the stop is recorded too, until the deadline: the purchase was sent and paid for.
+local lateWatch = {}   -- item ID -> true while a stopped run's batch of it is still watched: a hand buy of it is not recorded on its own then (its units are the batch's to record)
+
+local function WatchLate(pending, remaining)
+    local base = F.Owned(pending.id)
+    lateWatch[pending.id] = true
+    local function Look()
+        local gain = F.Owned(pending.id) - base
+        if gain > 0 then
+            local n = math.min(gain, remaining)
+            base, remaining = base + n, remaining - n
+            if F.Bought and F.Bought.RecordVendor then F.Bought.RecordVendor(pending.id, n, n / pending.row.bundle * pending.row.price) end
+            -- more than the batch still owed arrived: the rest is a hand buy made meanwhile (V.OnBuy leaves it to this watcher), at the price the vendor asks now
+            local excess = gain - n
+            if excess > 0 then
+                base = base + excess
+                local offer = V.Offers and V.Offers() and V.Offers()[pending.id]
+                if offer and F.Bought and F.Bought.RecordVendor then F.Bought.RecordVendor(pending.id, excess, excess * offer.price / offer.bundle) end
+            end
+        end
+        if remaining > 0 and GetTime() < pending.deadline then C_Timer.After(STEP, Look) else lateWatch[pending.id] = nil end
+    end
+    C_Timer.After(STEP, Look)
+end
+
+local function SettleWaiting(run, late)
+    local pending = run.waiting
+    if not pending then return end
+    run.waiting = nil
+    local got = math.max(0, math.min(pending.amount, F.Owned(pending.id) - (pending.expected - pending.amount)))
+    if got > 0 then
+        local copper = got / pending.row.bundle * pending.row.price
+        pending.row.done = (pending.row.done or 0) + got
+        run.spent = (run.spent or 0) + copper
+        if F.Bought and F.Bought.RecordVendor then F.Bought.RecordVendor(pending.id, got, copper) end
+    end
+    if late and got < pending.amount and GetTime() < pending.deadline then WatchLate(pending, pending.amount - got) end
+end
+
 local function Finish(run, reason)
     if V.run ~= run then return end
+    SettleWaiting(run, true)
     V.run = nil
     local bits = {}
     for _, row in ipairs(run.rows) do
@@ -727,6 +790,8 @@ end
 function V.Cancel(reason)
     if V.run then Finish(V.run, reason or "cancelled.") end
 end
+
+local handBuys = {}   -- item ID -> { before = the bag count when the first of these buys was seen, unit = copper each, tries } (hand purchases, below)
 
 local function Continue(run)
     if V.run ~= run then return end
@@ -742,12 +807,7 @@ local function Continue(run)
             run.waiting = nil
         elseif GetTime() >= pending.deadline then
             -- the bags may hold part of the batch: those units were paid for and are recorded (never a paid batch lost)
-            local got = math.min(pending.amount, F.Owned(pending.id) - (pending.expected - pending.amount))
-            if got > 0 then
-                pending.row.done = (pending.row.done or 0) + got
-                run.spent = (run.spent or 0) + got / pending.row.bundle * pending.row.price
-                if F.Bought and F.Bought.RecordVendor then F.Bought.RecordVendor(pending.id, got, got / pending.row.bundle * pending.row.price) end
-            end
+            SettleWaiting(run)
             Finish(run, "a purchase was not confirmed (bag space, a stock limit or a game prompt?).")
             return
         else
@@ -770,6 +830,14 @@ local function Continue(run)
             local maximum = type(GetMerchantItemMaxStack) == "function" and GetMerchantItemMaxStack(offer.index) or row.bundle
             local amount = math.min(remaining, math.floor(maximum / row.bundle) * row.bundle)
             if amount <= 0 then Finish(run, "this vendor cannot sell that bundle."); return end
+            -- the bags as they are NOW: another purchase or an incoming item may have taken the room the plan counted on
+            local free, stack = FreeSlots(), F.ItemMeta(row.id).stack
+            if not (free and stack) then Finish(run, "your bag space cannot be read."); return end
+            local reserve = BagReserve()
+            if math.ceil(math.max(0, amount - PartialRoom(row.id, stack)) / stack) > math.max(0, free - reserve) then
+                Finish(run, "your bags would have fewer than " .. reserve .. " free slots left.")
+                return
+            end
             row.sent = (row.sent or 0) + amount
             run.waiting = { id = row.id, row = row, amount = amount, expected = F.Owned(row.id) + amount, deadline = GetTime() + CONFIRM_SECONDS }
             local ok = pcall(BuyMerchantItem, offer.index, amount)
@@ -785,7 +853,6 @@ end
 -- is watched (a hook after the call, nothing is changed or blocked). Only a material of a saved recipe is kept, and not while the "+" run is buying (it records its
 -- own batches). What arrived is the bag's gain (a purchase is confirmed by the bags, as the run does: the quantity argument's meaning is not relied on) at the price
 -- the merchant asks for one unit, recorded as a purchase (Bought.lua lots), so the crafts count it as bought and not as owned.
-local handBuys = {}   -- item ID -> { before = the bag count when the first of these buys was seen, unit = copper each, tries }
 local HAND_STEP, HAND_TRIES = 0.6, 4
 
 local function SettleHand(id)
@@ -803,10 +870,21 @@ local function SettleHand(id)
     end
 end
 
+-- Hand buys still waiting when the "+" starts are settled now: what the bags show of them is recorded and the watch ends, so the run's own batches are never
+-- mixed into a hand buy's gain (a hand buy the bags have not shown yet is not guessed: it counts as owned material).
+local function SettleHands()
+    for id, watch in pairs(handBuys) do
+        handBuys[id] = nil
+        local gain = F.Owned(id) - watch.before
+        if gain > 0 and F.Bought and F.Bought.RecordVendor then F.Bought.RecordVendor(id, gain, gain * watch.unit) end
+    end
+end
+
 function V.OnBuy(index)
     if V.run or not (F.Bought and F.Bought.Resolve) or type(GetMerchantItemID) ~= "function" then return end
     local id = GetMerchantItemID(index)
     if not F.Integer(id, 1, 2147483647) or not F.Bought.Resolve(id) then return end
+    if lateWatch[id] then return end   -- (a stopped run's batch of this item is still being watched: its units are recorded there, once)
     local offers = V.Offers()
     local offer = offers and offers[id]
     if not offer then return end
@@ -856,10 +934,18 @@ function V.Buy(ahMode, selectedOnly, prefer)
             or "nothing to buy here: this vendor sells none of the materials your recipes use.")
         return false, "empty"
     end
+    SettleHands()
     V.run = { rows = plan.rows, position = 1, spent = 0 }
     V.Refresh()   -- greyed out while it buys
     Continue(V.run)
     return true
+end
+
+-- (the plan and the shared-material search are the expensive calls: each works the rows out once, however many plans it makes inside)
+do
+    local PlanImpl, ConflictImpl = V.Plan, V.Conflict
+    function V.Plan(...) return Memoised(PlanImpl, ...) end
+    function V.Conflict(...) return Memoised(ConflictImpl, ...) end
 end
 
 ---------------------------------------------------------------------------
@@ -879,14 +965,14 @@ local function IdleLines(plan)
     return { "Nothing to buy." }
 end
 
-local function Tip(button)
+local function DrawTip(button)
     if type(GameTooltip) ~= "table" then return end
     local S = F.Style   -- the palette every Profession Profit tooltip uses (Style.lua), not colours of its own
     local ahMode = type(IsShiftKeyDown) == "function" and IsShiftKeyDown() == true   -- Shift held: the AH plan (BestAH)
     local selectedOnly = not ahMode and type(IsControlKeyDown) == "function" and IsControlKeyDown() == true   -- Ctrl held: the selected recipe alone
     local plan = V.Plan(ahMode, selectedOnly)
     local group = (not V.run and not selectedOnly) and V.Conflict() or nil   -- (recipes that share a held material: a click opens the chooser)
-    GameTooltip:SetOwner(button, "ANCHOR_CURSOR_RIGHT")
+    if not F.TipOwner(button, "ANCHOR_CURSOR_RIGHT") then return end
     GameTooltip:ClearLines()
     S.StartRules()
     S.Title(GameTooltip, ahMode and "Buy materials (AH)" or (selectedOnly and "Buy materials (selected)" or "Buy materials"))
@@ -934,6 +1020,8 @@ local function Tip(button)
     S.FitRules(GameTooltip)   -- (the lines are as wide as the tooltip the other lines made)
 end
 
+local function Tip(button) Memoised(DrawTip, button) end   -- (the plan and the shared-material search below share one working out of the rows)
+
 -- The chooser beside the "+" (the Create All one, Craft.lua): a click on a recipe buys the supplies for it (the modifier held at that click picks the AH plan
 -- for the recipes limited by other materials: none here, the chosen recipe is planned as it is).
 function V.ToggleChooser(group)
@@ -960,7 +1048,8 @@ function V.EnsureButton()
     button:SetPoint("BOTTOMLEFT", parent, "BOTTOMRIGHT", 4, 30)   -- outside the merchant window's right edge, near its bottom (the Create All "+" sits at the profession window's bottom right too)
     button.accent = F.UI.W.GOLD
     button.label:SetTextColor(F.UI.W.GOLD[1], F.UI.W.GOLD[2], F.UI.W.GOLD[3])
-    button:SetScript("OnClick", function()
+    -- (one working out of the rows for the whole click: the shared-material search, the chooser and the plan to buy share it, Memoised above)
+    button:SetScript("OnClick", function() Memoised(function()
         local shift = type(IsShiftKeyDown) == "function" and IsShiftKeyDown() == true
         local ctrl = not shift and type(IsControlKeyDown) == "function" and IsControlKeyDown() == true
         if not V.run and not ctrl then   -- recipes that share a held material: the player chooses (a second click closes the chooser)
@@ -969,7 +1058,7 @@ function V.EnsureButton()
             if group and V.ToggleChooser(group) then return end
         end
         V.Buy(shift, ctrl)   -- Shift: the AH plan; Ctrl: the selected recipe
-    end)
+    end) end)
     button:HookScript("OnEnter", Tip)
     -- Shift or Ctrl pressed or released over the button: its tooltip is redrawn (the AH plan shows while Shift is held, the selected recipe's while Ctrl is)
     if F.Has(button, "RegisterEvent") then
@@ -1012,6 +1101,7 @@ end
 function V.OnMerchantShow()
     V.open = true
     V.HookBuys()
+    if F.MatVendors then F.MatVendors.Learn() end
     V.Refresh()
 end
 

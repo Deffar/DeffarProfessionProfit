@@ -158,7 +158,7 @@ function D.ItemsArrived()
 end
 
 -- Auctionator keeps a price until a newer one replaces it, so an item sold or expired long ago stays in its database with its old
--- price (human report 2026-11-25: items last seen 11 days before came back after every reload). A price last seen more than
+-- price (observed 2026-11-25: items last seen 11 days before came back after every reload). A price last seen more than
 -- MAX_AGE scan days ago, or with no day on record (the age cannot be told), is never used. The age is Auctionator's own GetPriceAge:
 -- whole scan days, so 1 is "seen yesterday or today".
 D.MAX_AGE = 1
@@ -331,7 +331,7 @@ end
 --    and TimeOfLastBrowseScan (IncrementalScan\Mixins\Frame.lua), set when the scan begins, not when it ends;
 --  * this addon's own record, F.db.lastScan (DeffarProfessionProfitDB is account-wide too), written when Auctionator's scan-start
 --    events are heard (D.ListenScans) and whenever the stamp above is newer. It is a clock time, so it keeps counting while no
---    character is logged in, and a scan made on one character is the same scan on every other (human report 2026-11-25: "Full scan
+--    character is logged in, and a scan made on one character is the same scan on every other (observed 2026-11-25: "Full scan
 --    ready" an instant after a scan).
 local function LastScan()
     local auctionator = _G.Auctionator
@@ -656,18 +656,24 @@ local function UpdateRows(rows, byKey)
         local entry = database.db[row.de.key]
         local price = type(entry) == "table" and entry.m or nil
         if F.Number(price) and price > 0 then
+            local redo = recompute or row.de.stale == true   -- (a row whose price was gone is valued again from today's prices when it comes back, never from its old gross)
+            row.de.stale = nil
             local gross = row.de.gross
-            if recompute then
+            if redo then
+                -- the value is worked out again from today's prices: when nothing has a price any more it is 0 (the row then reads as a loss), never the old figure
+                local value
                 if row.de.bracket then
-                    local value = D.Gross(row.de.bracket, unit)
-                    if value > 0 then gross = value end
+                    value = D.Gross(row.de.bracket, unit)
                 else
-                    local ok, value = pcall(api.GetDisenchantPriceByItemID, F.CALLER, row.itemID)
-                    if ok and F.Number(value) and value > 0 then gross = value end
+                    local ok, got = pcall(api.GetDisenchantPriceByItemID, F.CALLER, row.itemID)
+                    value = (ok and F.Number(got)) and got or 0
                 end
+                gross = value > 0 and value or 0
             end
             Apply(row, price, gross)
             row.de.age = D.Age(database, row.de.key) or row.de.age
+        else
+            row.de.stale = true   -- (the item's price is gone: the row keeps its old figures on screen, and D.Search will not search on them)
         end
         row.de.odds = row.de.bracket and D.ProfitChance(row.de.bracket, row.de.price, unit) or nil
     end
@@ -985,6 +991,10 @@ function D.Search(row)
         return nil
     end
     local de = row.de
+    if de.stale then
+        F.Print(row.name .. " has no price on record any more: refresh the list first.")
+        return nil
+    end
     local cap, margin = D.Cap(de)
     if cap < 1 then
         F.Print(row.name .. " is not worth buying at any price with a " .. margin .. "% margin.")
@@ -1073,7 +1083,7 @@ end
 -- AbortSearch calls the completion callback), and with the default setting (no entry for terms without results) that is an empty list
 -- exactly like a search that really found nothing. Auctionator aborts a search when the player leaves it: collapsing the list, opening
 -- the buy screen for a result, switching tab or closing the house, pressing Search again (Source\Tabs\Shopping\Mixins\Main.lua StopSearch).
--- Leaving the page while it was still loading made items with dozens of listings disappear from the list (human report, 2026-11-24).
+-- Leaving the page while it was still loading made items with dozens of listings disappear from the list (observed 2026-11-24).
 -- So the abort is wrapped on the shopping tab's search provider (the global frame AuctionatorShoppingFrame, FOR-0187): an end that
 -- arrives while an abort is running is not an answer. Without that frame the old behaviour stays and /dpp status says so.
 local aborting = false

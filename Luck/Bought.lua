@@ -7,18 +7,24 @@
 -- How the gold is found: the purse is read when the auction house opens and on every PLAYER_MONEY; each
 -- drop is remembered with its time. When a purchase notification arrives, the drops from the previous 2
 -- seconds that no earlier purchase used are its cost (the money may leave a moment before or after).
--- Purchases that arrive together (several stacks) share the drops in proportion to quantity x Auctionator
--- price. Gold spent in those same seconds on something else (a deposit, a vendor) would be charged by mistake.
+-- Purchases that arrive together take one drop each, in order, when there are as many drops as purchases (each purchase is its own
+-- drop); only when the counts differ do they share the drops in proportion to quantity x Auctionator price (an estimate, the only one
+-- there is). Gold spent in those same seconds on something else (a repair, a mail's cash on delivery) would be charged by mistake.
 --
 -- Only items that are a material of a saved cooking recipe are kept; every other purchase is ignored.
 -- Saved: F.db.bought[itemID] = { n = units bought, c = copper paid for them, p = last unit price, t = time }, and F.db.lots[itemID] = { { q = units left, p = unit price paid, t = time }, ... }
 -- oldest first: every purchase is a lot, and each craft takes its materials from the oldest lots first (first in, first out), so a
 -- craft's cost is what the units it used were really bought for. Units with no lot (looted, gathered, bought before lots were
 -- kept) are priced at market by the caller. The lots are not matched to what is in the bags: a material sold or used another
--- way keeps its lot until crafts use it up. At most MAX_LOTS lots an item; past that the two oldest are merged at their average.
+-- way keeps its lot until crafts use it up. At most MAX_LOTS lots an item; past that the two neighbouring lots with the closest unit prices are merged at their weighted average (their units and their copper in all are kept).
 -- Evidence (FOR-0180): the notification's payload was observed by a probe on the client; the chat
 -- line itself reached no CHAT_MSG_* event. Not yet confirmed: that GetMoney() has dropped within the 2 seconds
 -- (three retries at 0.6 s cover a later update) and that the first argument stays a plain name.
+-- The exact price: a purchase is told by the game BEFORE it is confirmed: StartCommoditiesPurchase(itemID, quantity), then
+-- COMMODITY_PRICE_UPDATED(unit, total), then ConfirmCommoditiesPurchase(itemID, quantity), then the notification (FOR-0180, trace
+-- 2026-12-05: 2 units, total 352 = the gold that left the purse). When the notification has such a confirmed quote (same item, same
+-- quantity) the purchase is charged the quote's total and the purse is not used for it (its drop is only marked as used, RunSettle); a batch
+-- with a purchase that has no quote is charged from the purse drops above as a whole, so no gold is counted twice.
 local _, F = ...
 local B = {}
 F.Bought = B
@@ -27,6 +33,13 @@ B.EVENT = "AUCTION_HOUSE_SHOW_COMMODITY_WON_NOTIFICATION"
 B.seen = 0           -- purchase notifications seen
 B.skipped = {}       -- reason -> count
 B.drops, B.pending = {}, {}
+B.owed = {}          -- { amount, time }: gold marked as not a purchase's before its drop was seen
+local OWED_SECONDS = 10
+local CONFIRM_SECONDS = 30   -- a confirmed quote waits this long for its notification
+local QUOTE_SECONDS = 300    -- a quote stands this long until it is confirmed
+B.confirmed = {}             -- { item = itemID, quantity, total, time }: confirmed purchases waiting for their notification
+B.settle = {}                -- { sum, parts = { copper, ... }, whole, tries }: quoted gold whose purse drop is still to be marked used (RunSettle)
+B.exactCount, B.estimatedCount = 0, 0   -- purchases charged from the game's quote / from the purse (/dpp status)
 local MAX = 2147483647
 local LOOKBACK, FLUSH_DELAY, MAX_RETRIES = 2, 0.6, 3   -- seconds, seconds, tries
 local retries, scheduled = 0, false
@@ -60,7 +73,20 @@ function B.OnMoney()
     if not now then return end
     if B.baseline and now < B.baseline then
         local time = GetTime()
-        B.drops[#B.drops + 1] = { time = time, amount = B.baseline - now }
+        local drop = { time = time, amount = B.baseline - now }
+        B.drops[#B.drops + 1] = drop
+        -- gold a vendor purchase or a deposit was recorded for before its drop was seen (IgnoreSpend): this drop is that gold
+        for index = #B.owed, 1, -1 do
+            local credit = B.owed[index]
+            if time - credit.time > OWED_SECONDS then
+                table.remove(B.owed, index)
+            elseif not drop.used and drop.amount <= credit.amount then
+                drop.used = true
+                credit.amount = credit.amount - drop.amount
+                if credit.amount <= 0 then table.remove(B.owed, index) end
+                break
+            end
+        end
         while #B.drops > 0 and time - B.drops[1].time > 30 do table.remove(B.drops, 1) end
     end
     B.baseline = now
@@ -111,7 +137,7 @@ end
 -- Lots
 ---------------------------------------------------------------------------
 
-local MAX_LOTS = 300
+local MAX_LOTS = 1000
 
 local function Lots(id, create)
     local db = F.db
@@ -145,13 +171,25 @@ function B.AddLot(id, quantity, unit)
         list[#list + 1] = { q = quantity, p = unit, t = F.Now() }
     end
     while #list > MAX_LOTS do
-        local a, b = list[1], list[2]
-        if GoodLot(a) and GoodLot(b) then
+        -- the two NEIGHBOURS whose unit prices are closest are merged at their weighted average (units and copper in all are kept), so the
+        -- distortion of which unit cost what is as small as it can be; a bad lot is dropped
+        local at, gap
+        for index = 1, #list - 1 do
+            local a, b = list[index], list[index + 1]
+            if GoodLot(a) and GoodLot(b) then
+                local difference = math.abs(a.p - b.p) / math.max(a.p, b.p, 1e-9)
+                if not gap or difference < gap then at, gap = index, difference end
+            else
+                at, gap = nil, nil
+                table.remove(list, GoodLot(a) and index + 1 or index)
+                break
+            end
+        end
+        if at then
+            local a, b = list[at], list[at + 1]
             a.p = (a.p * a.q + b.p * b.q) / (a.q + b.q)
             a.q = a.q + b.q
-            table.remove(list, 2)
-        else
-            table.remove(list, 1)
+            table.remove(list, at + 1)
         end
     end
 end
@@ -239,6 +277,30 @@ end
 -- Charges the pending purchases with the unused gold drops from just before the first of them.
 function B.Flush()
     if #B.pending == 0 then return end
+    -- purchases the game quoted (the oldest confirmed quote of the same item and quantity is each one's): charged exactly, their gold marked used
+    local quoted = true
+    for _, line in ipairs(B.pending) do
+        line.exact = line.exact or B.ClaimQuote(line.id, line.quantity)
+        if not line.exact then quoted = false end
+    end
+    if quoted then
+        local sum = 0
+        for _, line in ipairs(B.pending) do
+            sum = sum + line.exact
+            if not line.ignored then B.Record(line.id, line.quantity, line.exact) end
+            B.exactCount = B.exactCount + 1
+        end
+        local parts = {}
+        for _, line in ipairs(B.pending) do parts[#parts + 1] = line.exact end
+        B.settle[#B.settle + 1] = { sum = sum, parts = parts, whole = true, tries = 0 }
+        B.pending = {}
+        B.RunSettle()
+        return
+    end
+    -- a batch with a purchase that has no quote is charged from the purse as a whole: a quoted line's gold is a drop like the others.
+    -- The gold of quoted purchases still waiting for their drop is marked first, so it is not charged again here.
+    B.RunSettle(true)
+    for _, line in ipairs(B.pending) do line.exact = nil end
     local from = B.pending[1].time - LOOKBACK
     local spend, used = 0, {}
     for _, drop in ipairs(B.drops) do
@@ -258,27 +320,77 @@ function B.Flush()
     end
     retries = 0
     for _, drop in ipairs(used) do drop.used = true end
+    local paired = #used == #B.pending   -- one drop for each purchase, in order: each is charged its own drop, not a share by market price
     local weights, total = {}, 0
     for index, line in ipairs(B.pending) do
         weights[index] = line.quantity * ((line.id and F.AuctionPrice(line.id)) or 1)
         total = total + weights[index]
     end
     for index, line in ipairs(B.pending) do
-        if not line.ignored then B.Record(line.id, line.quantity, spend * weights[index] / total) end
+        if not line.ignored then
+            B.Record(line.id, line.quantity, paired and used[index].amount or spend * weights[index] / total)
+            B.estimatedCount = B.estimatedCount + 1
+        end
     end
     B.pending = {}
 end
 
--- Gold that left the purse for something that is not a purchase (an auction's deposit, Sales.lua): the unused drop of exactly that amount is marked used,
--- so no purchase is charged for it.
-function B.IgnoreSpend(amount)
+-- Gold that left the purse for something that is not a purchase (a vendor batch, an auction's deposit): the unused drops of exactly that amount are marked
+-- used, so no purchase is charged for it. One drop of that amount, or the newest run of unused drops that adds up to it (two hand purchases recorded together).
+-- When the drops are not seen yet (the purse may update after the bags) the amount is kept for a few seconds and the next drop takes it (B.OnMoney).
+-- Marks the newest run of unused drops that adds up to exactly `amount` as used; true when there is one.
+function B.MarkSpent(amount)
     if not (F.Number(amount) and amount > 0) then return false end
     local now = GetTime()
-    for index = #B.drops, 1, -1 do
-        local drop = B.drops[index]
-        if not drop.used and drop.amount == amount and now - drop.time <= 30 then drop.used = true; return true end
+    for last = #B.drops, 1, -1 do
+        local sum = 0
+        for first = last, 1, -1 do
+            local drop = B.drops[first]
+            if drop.used or now - drop.time > 30 then break end
+            sum = sum + drop.amount
+            if sum == amount then
+                for index = first, last do B.drops[index].used = true end
+                return true
+            end
+            if sum > amount then break end
+        end
     end
     return false
+end
+
+function B.IgnoreSpend(amount)
+    if not (F.Number(amount) and amount > 0) then return false end
+    if B.MarkSpent(amount) then return true end
+    B.owed[#B.owed + 1] = { amount = amount, time = GetTime() }
+    return false
+end
+
+-- The gold of quoted purchases: their drops are marked used so no later purchase is charged for them. The purse may update after the notification, so
+-- this tries again a few times (no credit is kept: an unrelated drop is never taken for them). One drop for the whole batch, or one for each purchase.
+local settling = false
+function B.RunSettle(again)   -- again: a look made for another reason (it is not one of the item's tries)
+    local keep = {}
+    for _, item in ipairs(B.settle) do
+        if not again then item.tries = item.tries + 1 end
+        local done = item.whole and B.MarkSpent(item.sum)
+        if not done then
+            local left = {}
+            for _, amount in ipairs(item.parts) do
+                if B.MarkSpent(amount) then item.whole = false else left[#left + 1] = amount end
+            end
+            item.parts = left
+            done = #left == 0
+        end
+        if not done and item.tries <= MAX_RETRIES then keep[#keep + 1] = item end
+    end
+    B.settle = keep
+    if #keep > 0 and not settling then
+        settling = true
+        C_Timer.After(FLUSH_DELAY, function()
+            settling = false
+            B.RunSettle()
+        end)
+    end
 end
 
 ---------------------------------------------------------------------------
@@ -290,6 +402,8 @@ end
 
 B.quoteTrace = false
 B.quoteSeen = { start = 0, confirm = 0, price = 0 }
+B.quoteStart = nil   -- { item, quantity }: the purchase just started
+B.quote = nil        -- { item, quantity, unit, total, time }: its quoted price, until it is confirmed
 local quoteHooked = false
 
 local function Trace(text)
@@ -300,7 +414,52 @@ end
 function B.OnQuote(unit, total)
     B.quoteSeen.price = B.quoteSeen.price + 1
     B.lastQuote = { unit = unit, total = total, time = GetTime() }
+    -- the price of the purchase just started (a later update of the same purchase replaces it)
+    local start = B.quoteStart
+    if start and F.Number(total) and total > 0 and total == math.floor(total) then
+        B.quote = { item = start.item, quantity = start.quantity, unit = unit, total = total, time = GetTime() }
+    end
     Trace("COMMODITY_PRICE_UPDATED unit=" .. tostring(unit) .. " total=" .. tostring(total))
+end
+
+-- ConfirmCommoditiesPurchase(item, quantity): the quote of this purchase (same item, same quantity, not older than QUOTE_SECONDS) is what will be
+-- charged. It waits for the notification (ClaimQuote). A confirm with no matching quote leaves nothing: that purchase is charged from the purse.
+function B.OnConfirm(item, quantity)
+    local quote, now = B.quote, GetTime()
+    B.quote = nil
+    for index = #B.confirmed, 1, -1 do
+        if now - B.confirmed[index].time > CONFIRM_SECONDS then table.remove(B.confirmed, index) end
+    end
+    if not (quote and quote.item == item and quote.quantity == quantity and now - quote.time <= QUOTE_SECONDS) then return false end
+    B.confirmed[#B.confirmed + 1] = { item = item, quantity = quantity, total = quote.total, time = now }
+    while #B.confirmed > 20 do table.remove(B.confirmed, 1) end
+    return true
+end
+
+-- The confirmed quote of a purchase the notification reported: its item (nil: not a material, then any confirmed item that is not one) and quantity
+-- must match. The OLDEST match is used up (purchases are reported in the order they were confirmed; a confirm that never went through is dropped when
+-- it is older than CONFIRM_SECONDS). Returns the copper total, or nil.
+function B.ClaimQuote(id, quantity)
+    local now, reagents = GetTime(), nil
+    for index = #B.confirmed, 1, -1 do
+        if now - B.confirmed[index].time > CONFIRM_SECONDS then table.remove(B.confirmed, index) end
+    end
+    for index, confirm in ipairs(B.confirmed) do
+        local same = confirm.quantity == quantity
+        if same then
+            if id then
+                same = confirm.item == id
+            else
+                reagents = reagents or B.Reagents()
+                same = not reagents[confirm.item]
+            end
+        end
+        if same then
+            table.remove(B.confirmed, index)
+            return confirm.total
+        end
+    end
+    return nil
 end
 
 function B.HookQuote()
@@ -311,6 +470,7 @@ function B.HookQuote()
     if F.Has(api, "StartCommoditiesPurchase") then
         hooksecurefunc(api, "StartCommoditiesPurchase", function(item, quantity)
             B.quoteSeen.start = B.quoteSeen.start + 1
+            B.quoteStart, B.quote = { item = item, quantity = quantity }, nil   -- a new purchase voids the old quote
             Trace("StartCommoditiesPurchase item=" .. tostring(item) .. " quantity=" .. tostring(quantity))
         end)
         hooked = hooked + 1
@@ -318,6 +478,7 @@ function B.HookQuote()
     if F.Has(api, "ConfirmCommoditiesPurchase") then
         hooksecurefunc(api, "ConfirmCommoditiesPurchase", function(item, quantity)
             B.quoteSeen.confirm = B.quoteSeen.confirm + 1
+            B.OnConfirm(item, quantity)
             Trace("ConfirmCommoditiesPurchase item=" .. tostring(item) .. " quantity=" .. tostring(quantity))
         end)
         hooked = hooked + 1

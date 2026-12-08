@@ -2,7 +2,7 @@
 -- caches, the Master Chef rank read, and the list of rows the window shows. No frames (UI.lua) and
 -- no event registration (Core.lua). The arithmetic is in Calc.lua.
 local addonName, F = ...
-F.VERSION = "0.50.0"
+F.VERSION = "0.51.0"
 F.CALLER = addonName   -- Auctionator wants the calling addon's name as its first argument
 F.eventIssues = {}
 
@@ -47,6 +47,18 @@ end
 
 function F.Print(message)
     print("|cffffd100DPP|r " .. message)
+end
+
+-- The hover tips can be switched off (the settings window: Hover tips; saved as db.hoverTips, on unless it is false). Every tooltip the addon shows
+-- starts with F.TipOwner instead of GameTooltip:SetOwner: false means "show nothing", and the caller returns.
+function F.TipsOn()
+    return not (F.db and F.db.hoverTips == false)
+end
+
+function F.TipOwner(owner, anchor)
+    if type(GameTooltip) ~= "table" or not F.TipsOn() then return false end
+    GameTooltip:SetOwner(owner, anchor)
+    return true
 end
 
 -- Spam guard: true when `key` has not been
@@ -141,7 +153,7 @@ F.PROFESSIONS = {
     tailoring = { key = "tailoring", name = "Tailoring", store = "tailoring", proc = false, line = 197, gear = true },
     -- Leatherworking works like Tailoring: the learned recipes whose result a vendor buys. 165 is the skill line Wowhead Forever gives its rank spells
     -- (Leatherworking 3104 / 3811 / 10662: `skill` 165, read 2026-11-27); the open window is also recognised by its profession name.
-    leatherworking = { key = "leatherworking", name = "Leatherworking", store = "leatherworking", proc = false, line = 165, gear = true },
+    leatherworking = { key = "leatherworking", name = "Leatherworking", store = "leatherworking", proc = false, line = 165, gear = true, listUnsellable = true },
     -- Alchemy, Blacksmithing, First Aid and Mining work like Leatherworking: the learned recipes whose result a vendor buys (or the auction house pays for). The
     -- skill lines are the classic numbers (Alchemy 171, Blacksmithing 164, First Aid 129, Mining 186): HYPOTHESES until each window reports its own
     -- (Leatherworking's 165 was confirmed in game, FOR-0216); the open window is also recognised by its profession name. Only Blacksmithing makes gear
@@ -233,7 +245,7 @@ function F.ProfessionSlots()
     return slots
 end
 
--- Where a tab goes in the tab row (the human's order, 2026-11-27): Cooking first, then the main professions in the character's slot order, then First
+-- Where a tab goes in the tab row: Cooking first, then the main professions in the character's slot order, then First
 -- Aid, then Fishing; a tab that is none of those (the luck window's AH sales) last. The main professions the slots do not name keep F.TAB_ORDER.
 local SECONDARY = { cooking = 0, firstaid = 3, fishing = 4 }
 local function TabGroup(key, slots)
@@ -310,6 +322,37 @@ function F.Char()
     return entry, key
 end
 
+-- A saved recipe a build cannot price (not a table, no output, a reagent slot that is not a table or has no id list or a quantity that is not a positive number) is
+-- removed at load: the profession window saves it again when it is opened, and every module can rely on the shape. Returns how many were removed.
+function F.SanitizeRecipes(db)
+    local removed = 0
+    if type(db) ~= "table" or type(db.chars) ~= "table" then return 0 end
+    for _, char in pairs(db.chars) do
+        if type(char) == "table" then
+            for _, key in ipairs(F.TABS) do
+                local store = char[F.PROFESSIONS[key].store]
+                if type(store) == "table" then
+                    for id, recipe in pairs(store) do
+                        local good = type(recipe) == "table" and F.Integer(recipe.out, 1, 2147483647) and type(recipe.r) == "table"
+                        if good then
+                            for _, reagent in ipairs(recipe.r) do
+                                local ids = type(reagent) == "table" and reagent.ids or nil
+                                local idsGood = type(ids) == "table"
+                                for _, id in ipairs(idsGood and ids or {}) do
+                                    if not F.Integer(id, 1, 2147483647) then idsGood = false; break end   -- (an alternative that is not an item id would break the lookups)
+                                end
+                                if not (idsGood and F.QtyOf(reagent)) then good = false; break end
+                            end
+                        end
+                        if not good then store[id] = nil; removed = removed + 1 end
+                    end
+                end
+            end
+        end
+    end
+    return removed
+end
+
 ---------------------------------------------------------------------------
 -- Items
 ---------------------------------------------------------------------------
@@ -364,7 +407,7 @@ function F.ItemMeta(id)
     end
     if (m.sell == nil or not m.name) and F.Has(C_Item, "RequestLoadItemDataByID") then
         -- GET_ITEM_INFO_RECEIVED refreshes the window. Asked again every few seconds (up to 5 more times) while the item has still not come:
-        -- thousands of requests made at once on a build of the Enchanting list are not all answered (human report 2026-11-26: the list stayed
+        -- thousands of requests made at once on a build of the Enchanting list are not all answered (observed 2026-11-26: the list stayed
         -- empty until the items were shown in the auction house panel, which loads them itself)
         local now = type(GetTime) == "function" and GetTime() or 0
         if not m.requested or ((m.asked or 0) < 5 and now - (m.askedAt or now) >= 5) then
@@ -409,7 +452,7 @@ end
 
 -- What the character carries: the bags only. A craft, the vendor "+" and "Owned mats free" must not count what sits in the bank, so every
 -- optional place is switched off by name (C_Item.GetItemCount(item, includeBank, includeUses, includeReagentBank, includeAccountBank)):
--- a Create All that counted the bank started a craft the bags could not make (human report, 2026-11-25). Whether Forever's own default
+-- a Create All that counted the bank started a craft the bags could not make (observed 2026-11-25). Whether Forever's own default
 -- already left them out is unknown (FOR-0207, a HYPOTHESIS): asking for them off is right either way.
 function F.Owned(id)
     local count
@@ -480,11 +523,18 @@ function F.SellPrice(id)
     if F.SellDE() then
         return F.Disenchant.ValueOf(id)   -- the average of what it disenchants into (Disenchant.lua): nil while its data loads, 0 if it cannot be
     end
-    if F.db and F.db.sellAH == true then
-        local ah = F.AuctionPrice(id)
-        return ah and math.floor(ah * (1 - F.AH_CUT)) or 0
-    end
+    if F.db and F.db.sellAH == true then return F.AHSellPrice(id) end
+    return F.VendorSellPrice(id)
+end
+
+-- The two bases on their own (the compare columns show both at once): what one item brings in from a vendor, and from the auction house less its cut.
+function F.VendorSellPrice(id)
     return F.ItemMeta(id).sell
+end
+
+function F.AHSellPrice(id)
+    local ah = F.AuctionPrice(id)
+    return ah and ah * (1 - F.AH_CUT) or 0   -- (the fraction of a copper is kept: 20 items at 1c are worth 19c, not 0; the money text rounds)
 end
 
 -- Days since the item was last seen in the auction house; nil when never seen or older than 21 days
@@ -506,7 +556,7 @@ function F.VendorEstimate(id)
 end
 
 -- What it costs to get one of an item: the vendor buy price saved when a merchant was visited, whenever a vendor sells it without a stock limit
--- (human, 2026-11-30: an auction listing at 1c for an item a vendor sells must not move the craft cost); otherwise the Auctionator price, and for a
+-- (an auction listing at 1c for an item a vendor sells must not move the craft cost); otherwise the Auctionator price, and for a
 -- limited-stock vendor item the cheaper of the two (the vendor runs out). Returns cost, source ("ah" or "vendor"), ah, vendor, estimated.
 function F.UnitCost(id)
     local ah = F.AuctionPrice(id)
@@ -514,7 +564,7 @@ function F.UnitCost(id)
     local vendor = (type(saved) == "table" and F.Number(saved.c) and saved.c > 0) and saved.c or nil
     if vendor and saved.l ~= true then return vendor, "vendor", ah, vendor end
     -- a vendor sells it without a limit but no price is saved yet (a fresh character): the average of the vendors' listed prices until one is visited, never
-    -- the AH price (human, 2026-11-30). The fifth value says the price is such an estimate.
+    -- the AH price. The fifth value says the price is such an estimate.
     if not vendor then
         local estimate = F.VendorEstimate(id)
         if estimate then return estimate, "vendor", ah, estimate, true end
@@ -598,7 +648,7 @@ end
 
 -- What a hotfix changed in a recipe: the lines that tell the player ("Small Egg 2 -> 1", "makes 1 -> 2", "+Salt x1", "-Pepper"), comparing
 -- a recipe as it was saved with the one the game gives now. Empty when nothing differs or an entry is not readable. (Plain "->": the chat font
--- has no arrow glyph.) Blizzard changed Skywall Souffle's egg cost without a patch note, human report 2026-11-26.
+-- has no arrow glyph.) Blizzard changed Skywall Souffle's egg cost without a patch note, observed 2026-11-26.
 local function ReagentMap(reagents)
     local map, order = {}, {}
     if not F.Table(reagents) then return nil end
@@ -678,7 +728,7 @@ F.WindowProfession = WindowProfession   -- (Craft.lua: which saved profession th
 -- (C_TradeSkillUI.GetTradeSkillLineForRecipe). On Forever it answers (a skill line number such as 2941, the NAME of the profession) for an
 -- Engineering recipe, read from `/dpp status` on 2026-11-25 (FOR-0208): "2941/Engineering". The name is compared with the window's profession
 -- name and the profession's own; a numeric parent (the retail answer) with the skill lines. A Blacksmithing recipe turned up on the
--- Engineering tab, human report 2026-11-25. True when the game does not say (no such function, no answer): nothing is left out on a guess.
+-- Engineering tab, observed 2026-11-25. True when the game does not say (no such function, no answer): nothing is left out on a guess.
 local function Belongs(api, recipeID, window, key)
     if not F.Has(api, "GetTradeSkillLineForRecipe") then return true end
     local line, parent = api.GetTradeSkillLineForRecipe(recipeID)
@@ -753,7 +803,7 @@ function F.CacheRecipes()
         lineCheck = F.Has(api, "GetTradeSkillLineForRecipe"), lines = {} }
     -- The skill-line check is only trusted when it agrees with the window on most of the learned recipes it lists: if it would leave out more
     -- than half of them, the window and the lines disagree about which profession this is, and nothing is left out (an Engineering tab with
-    -- only Blacksmithing recipes was the result of trusting it, human report 2026-11-25). What lines the recipes gave is kept for /dpp status.
+    -- only Blacksmithing recipes was the result of trusting it, observed 2026-11-25). What lines the recipes gave is kept for /dpp status.
     local reliable = true
     if profession and result.lineCheck then
         local learned, outside = 0, 0
@@ -932,11 +982,14 @@ function F.RecordCast(id, seconds)
     local char = F.Char()
     if not (char and F.Integer(id, 1, 2147483647) and F.Number(seconds)) then return false end
     if seconds < MIN_CAST or seconds > MAX_CAST then return false end
-    local store = F.RodWorn() and char.castRod or char.cast
+    -- the rod speeds up Cooking only (FOR-0199): another profession's time is one time, and only a cooking recipe teaches the ratio
+    local _, prof = F.FindRecipe(id)
+    local cooking = prof == "cooking"
+    local store = (cooking and F.RodWorn()) and char.castRod or char.cast
     store[id] = seconds
     -- a recipe timed both ways teaches the ratio (used for the recipes timed only one way)
     local plain, fast = char.cast[id], char.castRod[id]
-    if F.Number(plain) and F.Number(fast) and plain > 0 then
+    if cooking and F.Number(plain) and F.Number(fast) and plain > 0 then
         local ratio = fast / plain
         if ratio >= 0.4 and ratio <= 0.95 then char.rodRatio = ratio end
     end
@@ -949,15 +1002,15 @@ local function Valid(seconds) return F.Number(seconds) and seconds >= MIN_CAST a
 function F.CraftSeconds(id)
     local char = F.Char()
     local rod = F.RodWorn()
-    -- Cooking: every recipe is a 3 s cast, and Cookie's Stirring Rod makes it faster by a fixed ratio (human, 2026-12-04: no measuring, it only added noise to the per-hour
+    -- Cooking: every recipe is a 3 s cast, and Cookie's Stirring Rod makes it faster by a fixed ratio (no measuring, it only added noise to the per-hour
     -- figures). The measured times are still kept (F.RecordCast), because they teach the rod's ratio.
     local _, prof = F.FindRecipe(id)
     if prof == "cooking" then return F.DEFAULT_CAST * (rod and F.RodRatio() or 1), "fixed" end
-    local measured = char and (rod and char.castRod or char.cast)[id]
+    local measured = char and char.cast[id]
     if Valid(measured) then return measured, "measured" end
-    -- timed only the other way: scaled by the rod's ratio ("scaled")
-    local other = char and (rod and char.cast or char.castRod)[id]
-    if Valid(other) then return rod and other * F.RodRatio() or other / F.RodRatio(), "scaled" end
+    -- (a time saved with the rod worn before the rod was known to affect Cooking only: used as it is, never scaled)
+    local legacy = char and char.castRod[id]
+    if Valid(legacy) then return legacy, "measured" end
     if F.Has(_G.C_Spell, "GetSpellInfo") then
         local info = _G.C_Spell.GetSpellInfo(id)
         local ms = F.Table(info) and info.castTime or nil
@@ -997,7 +1050,7 @@ function F.OnCraft(recipeID, numCasts)
     local each, source = F.CraftSeconds(recipeID)
     -- one line per recipe per 10 s, however often Create All is pressed
     if not F.Throttle("time" .. recipeID, 10) then return end
-    F.Print("Craft time: " .. ((source == "default" or source == "scaled") and "~" or "") .. F.DurationText(numCasts * each))
+    if F.db.printCraftTime ~= false then F.Print("Craft time: " .. ((source == "default" or source == "scaled") and "~" or "") .. F.DurationText(numCasts * each)) end
 end
 
 local craftsHooked = false
@@ -1037,19 +1090,33 @@ function F.CraftContext()
                 local qMin = tonumber(recipe.qMin) or 1
                 local qMax = tonumber(recipe.qMax) or qMin
                 local yield = (qMin + qMax) / 2
-                local held = ctx.producers[recipe.out]
-                if yield >= 1 and (not held or id < held.id) then
-                    ctx.producers[recipe.out] = { id = id, recipe = recipe, yield = yield }
+                if yield >= 1 then   -- (every recipe that makes the item is a route: Route takes the cheapest)
+                    local list = ctx.producers[recipe.out]
+                    if not list then list = {}; ctx.producers[recipe.out] = list end
+                    list[#list + 1] = { id = id, recipe = recipe, yield = yield }
                 end
             end
         end
     end
+    for _, list in pairs(ctx.producers) do table.sort(list, function(a, b) return a.id < b.id end) end
     return ctx
 end
+
+-- A reagent slot's quantity: 1 when the slot gives none, the number when it is a positive finite one, nil for anything else (a malformed saved slot is not priced).
+local function QtyOf(reagent)
+    if type(reagent) ~= "table" then return nil end
+    if reagent.qty == nil then return 1 end
+    local qty = tonumber(reagent.qty)
+    if qty and qty == qty and qty > 0 and qty < math.huge then return qty end
+    return nil
+end
+
+F.QtyOf = QtyOf
 
 -- { cost = copper per unit by the cheapest route, market = the price to buy it (or nil), craft = the producer used when
 -- making it is cheaper }; cost is nil when it cannot be priced. `path` holds the items being worked out (a cycle guard).
 local function Route(ctx, id, depth, path)
+    if not F.Integer(id, 1, 2147483647) then return {} end
     local known = ctx.routes[id]
     if known then return known end
     local market = ctx.market[id]
@@ -1059,26 +1126,34 @@ local function Route(ctx, id, depth, path)
     end
     market = market or nil
     local result = { cost = market, market = market }
-    local producer = ctx.producers[id]
-    if producer and depth < CRAFT_DEPTH and not path[id] then
+    local producers = ctx.producers[id]
+    if producers and depth < CRAFT_DEPTH and not path[id] then
         path[id] = true
-        local total, priced = 0, true
-        for _, reagent in ipairs(producer.recipe.r) do
-            local cheapest
-            for _, option in ipairs(type(reagent.ids) == "table" and reagent.ids or {}) do
-                local sub = Route(ctx, option, depth + 1, path)
-                if sub.cost and (not cheapest or sub.cost < cheapest) then cheapest = sub.cost end
+        local ownedFree = F.db ~= nil and F.db.ownedFree == true
+        local bestEach, bestProducer
+        for _, producer in ipairs(producers) do
+            local total, priced = 0, true
+            for _, reagent in ipairs(producer.recipe.r) do
+                local qty = QtyOf(reagent)
+                local cheapest
+                for _, option in ipairs(qty and type(reagent.ids) == "table" and reagent.ids or {}) do
+                    local sub = Route(ctx, option, depth + 1, path)
+                    local cost = sub.cost
+                    if ownedFree and F.Owned(option) >= qty then cost = 0 end   -- (held and counted as free, priced or not: the route that uses it is the cheaper one)
+                    if cost and (not cheapest or cost < cheapest) then cheapest = cost end
+                end
+                if not cheapest then priced = false; break end
+                total = total + cheapest * qty
             end
-            if not cheapest then priced = false; break end
-            total = total + cheapest * (tonumber(reagent.qty) or 1)
+            if priced then
+                local each = total / producer.yield
+                if not bestEach or each < bestEach then bestEach, bestProducer = each, producer end
+            end
         end
         path[id] = nil
-        if priced then
-            local each = total / producer.yield
-            if not market or each < market then result.cost, result.craft = each, producer end
-        end
+        if bestEach and (not market or bestEach < market) then result.cost, result.craft = bestEach, bestProducer end
     end
-    if not producer or next(path) == nil then ctx.routes[id] = result end   -- (a result worked out inside a cycle guard is not kept)
+    if not producers or next(path) == nil then ctx.routes[id] = result end   -- (a result worked out inside a cycle guard is not kept)
     return result
 end
 
@@ -1099,7 +1174,11 @@ function F.Flatten(recipe, ctx)
         end
     end
     local function expand(reagent, qty, depth, path)
-        local ids = type(reagent.ids) == "table" and reagent.ids or {}
+        if type(reagent) ~= "table" then return end
+        local ids = {}
+        for _, id in ipairs(type(reagent.ids) == "table" and reagent.ids or {}) do
+            if F.Integer(id, 1, 2147483647) then ids[#ids + 1] = id end   -- (an alternative that is no item id is left out: a saved slot can be malformed)
+        end
         local bestID, best
         for _, id in ipairs(ids) do
             local route = Route(ctx, id, depth, path)
@@ -1119,14 +1198,14 @@ function F.Flatten(recipe, ctx)
             seconds = seconds + crafts * (F.CraftSeconds(producer.id))
             path[bestID] = true
             for _, sub in ipairs(producer.recipe.r) do
-                expand(sub, crafts * (tonumber(sub.qty) or 1), depth + 1, path)
+                expand(sub, crafts * (QtyOf(sub) or 1), depth + 1, path)
             end
             path[bestID] = nil
         else
             addRaw(ids, qty)
         end
     end
-    for _, reagent in ipairs(recipe.r or {}) do expand(reagent, tonumber(reagent.qty) or 1, 0, {}) end
+    for _, reagent in ipairs(recipe.r or {}) do expand(reagent, QtyOf(reagent) or 1, 0, {}) end
     return order, viaOrder, seconds
 end
 
@@ -1141,7 +1220,7 @@ end
 -- Calc.Evaluate result at the current rank (a profession without an extra-result chance is always rank 0, source
 -- "none"). Returns rows, info where info = { prof, proc, rank, source, seen, count, missing (rows with an
 -- unknown material price), oldest (oldest Auctionator price age in days that a row used) }.
-local function BuildRowsOf(prof)
+local function BuildRowsOf(prof, keep)
     local db = F.db
     local rows = {}
     prof = F.PROFESSIONS[prof] and prof or F.Tab()
@@ -1150,6 +1229,7 @@ local function BuildRowsOf(prof)
     local rank, source, seen = 0, "none", nil
     if proc then rank, source, seen = F.CurrentRank() end
     local info = { prof = prof, proc = proc, rank = rank, source = source, seen = seen, count = 0, missing = 0, loading = 0 }
+    F.Prices.fallbacks = {}   -- (the TSM sources other than the chosen one that priced something in this build: Prices.lua)
     local char = F.Char()
     if not (db and char) then return rows, info end
     local recipes = F.RecipesOf(char, prof)
@@ -1173,16 +1253,22 @@ local function BuildRowsOf(prof)
         sell = F.SellPrice,
     }
     local opts = { ownedFree = db.ownedFree == true }
-    local craftCtx = F.CraftContext()
+    -- "Compare" (db.compare): each row also gets the other basis's Evaluate (row.evV vendor, row.evA auction house), from the same materials. Not for a
+    -- filtered build (the "+" buttons need none of it) and not while the Disenchant basis is on.
+    local compare = db.compare == true and not keep and not F.SellDE()
+    local craftCtx   -- (made when the first row needs it: a build that keeps no recipe prices nothing)
 
     local oldest
     -- One row for a recipe: a learned one (the character's saved recipes), or with `unknown` one of the profession's catalog
     -- (Catalog.lua) that the character has not learned, listed when "Known recipes" is unticked.
     local function Add(id, recipe, unknown)
+        if keep and not keep(id, recipe) then return end   -- (a caller that needs some of the recipes only: they are the only ones priced)
         local blueprint = type(recipe) == "table" and (recipe.blueprint == true or (F.CATALOG and F.CATALOG[prof] and F.CATALOG[prof][id] and F.CATALOG[prof][id].blueprint == true))
         if type(recipe) == "table" and F.Integer(recipe.out, 1, 2147483647) and type(recipe.r) == "table"
-            and (proc or blueprint or F.ItemMeta(recipe.out).sell ~= 0 or (db.sellAH == true and F.AuctionPrice(recipe.out))
-                or (F.SellDE() and (F.Disenchant.ValueOf(recipe.out) or 1) > 0)) then   -- (a result nobody buys is only ever a material; a Blueprint's result is a station: always listed)
+            and (proc or blueprint or F.PROFESSIONS[prof].listUnsellable == true or F.ItemMeta(recipe.out).sell ~= 0 or ((db.sellAH == true or compare) and F.AuctionPrice(recipe.out))
+                or (F.SellDE() and (F.Disenchant.ValueOf(recipe.out) or 1) > 0)) then
+            -- (a result nobody buys is only ever a material; a Blueprint's result is a station: always listed. Leatherworking lists every recipe whether or not a
+            -- vendor buys the result, learned or not: the armor kits are not vendor-sellable and their auction house price is shown)
             local item = F.ItemMeta(recipe.out)
             if unknown and F.Integer(recipe.item, 1, 2147483647) then F.ItemMeta(recipe.item) end   -- (the recipe item's data is asked for now, so its bind type is there at the hover and kept for the next session)
             -- (an unlearned recipe waits for the item data; Cooking's catalog also keeps food only, the others' lists every result a vendor or the AH buys, as for a learned one)
@@ -1190,6 +1276,7 @@ local function BuildRowsOf(prof)
             local seconds, secondsFrom = F.CraftSeconds(id)
             -- Materials the player makes cheaper than they can buy them: costed by their own materials, and their
             -- casting time added to this recipe's.
+            craftCtx = craftCtx or F.CraftContext()
             local flat, via, extra = F.Flatten(recipe, craftCtx)
             local evRecipe = recipe
             if #via > 0 then
@@ -1217,17 +1304,31 @@ local function BuildRowsOf(prof)
                     end
                 end
             end
+            -- Compare: the same recipe on the other basis, the materials already priced above
+            local evV, evA
+            if compare then
+                local other = F.Calc.Evaluate(evRecipe, rank, { unitCost = env.unitCost, owned = env.owned, seconds = env.seconds,
+                    sell = db.sellAH == true and F.VendorSellPrice or F.AHSellPrice }, opts)
+                other.secondsFrom, other.estimated = secondsFrom, ev.estimated
+                if db.sellAH == true then evA, evV = ev, other else evV, evA = ev, other end
+            end
+            local sold, rate   -- (the TSM view: how well the result sells, for the Sold/day and Sale % columns; the "+" buttons' builds need none of it)
+            if not keep and F.Prices.Addon() == "tsm" then sold, rate = F.Prices.TSMDemand(recipe.out) end
             -- the optional AH comparison: what the finished food would fetch on the auction house
             local ah = F.AuctionPrice(recipe.out)
+            if ah and (db.sellAH == true or compare) then   -- (the finished item's price is the sale value in this mode: its age counts like a material's)
+                local age = F.AuctionAge(recipe.out)
+                if age and (not oldest or age > oldest) then oldest = age end
+            end
             local vendor = item.sell   -- vendorValue is the other side of the comparison column in "Sell at AH" mode
-            rows[#rows + 1] = { id = id, recipe = recipe, ev = ev, item = item, via = via, unknown = unknown or nil, blueprint = blueprint or nil,
+            rows[#rows + 1] = { id = id, recipe = recipe, ev = ev, evV = evV, evA = evA, sold = sold, rate = rate, item = item, via = via, unknown = unknown or nil, blueprint = blueprint or nil,
                 ahValue = ah and ah * ev.yield or nil,
                 vendorValue = (vendor and vendor > 0) and vendor * ev.yield or nil,
                 name = recipe.name or item.name or ("Recipe " .. id) }
         end
     end
     for id, recipe in pairs(recipes) do Add(id, recipe, false) end
-    if db.showUnlearned == true and F.CATALOG and F.CATALOG[prof] then
+    if db.showUnlearned == true and F.CATALOG and F.CATALOG[prof] and not keep then   -- (a filtered build is of the learned recipes)
         for id, recipe in pairs(F.CATALOG[prof]) do
             if not recipes[id] then Add(id, recipe, true) end
         end
@@ -1236,12 +1337,27 @@ local function BuildRowsOf(prof)
     return rows, info
 end
 
-function F.BuildRows(prof)
+-- How long the row builds take, for /dpp status (a freeze at the profession window or a vendor is a row build until shown otherwise): count, total and
+-- longest in milliseconds. Only where the client has debugprofilestop.
+F.perf = { builds = 0, ms = 0, max = 0 }
+
+-- `keep` (optional): function(id, recipe) -> true for the learned recipes wanted; the others are not priced (the "+" buttons need the recipes the bags
+-- can make, not every saved one). Without it every recipe is built, the unlearned catalog ones too when they are shown.
+function F.BuildRows(prof, keep)
     prof = F.PROFESSIONS[prof] and prof or F.Tab()
     local before = buildingTab
     buildingTab = prof
-    local ok, rows, info = pcall(BuildRowsOf, prof)
+    local clock = type(_G.debugprofilestop) == "function" and _G.debugprofilestop or nil
+    local started = clock and clock() or nil
+    local ok, rows, info = pcall(BuildRowsOf, prof, keep)
     buildingTab = before
+    if started then
+        local spent = clock() - started
+        if F.Number(spent) and spent >= 0 then
+            F.perf.builds, F.perf.ms = F.perf.builds + 1, F.perf.ms + spent
+            if spent > F.perf.max then F.perf.max = spent end
+        end
+    end
     if not ok then error(rows, 0) end
     return rows, info
 end

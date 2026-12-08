@@ -7,7 +7,8 @@
 --   * an item (the Salt Shaker, which an Engineer makes and a Leatherworker uses): C_Container.GetItemCooldown(itemID) -> start, duration, 1
 --     (C_Item.GetItemCooldown(itemID) gives the same). The cooldown is in the item, not in the profession window.
 --   * a cooldown of 10 s or less is the global cooldown, not a craft's, and is ignored.
--- An entry shows only when the character knows one of its recipes (a spell) or holds the item (bags and bank).
+-- An entry shows only when the character knows one of its recipes (a spell) or holds the item (bags and bank). An item kept only in the bank is read from its
+-- bank slot (BankSlotCooldown) when the item's own reading says nothing is cooling.
 local _, F = ...
 local D = {}
 F.Cooldowns = D
@@ -26,24 +27,32 @@ local function Now()
     return type(_G.GetTime) == "function" and _G.GetTime() or 0
 end
 
+-- The real clock (the server's time): GetTime is the PC's own and starts again with the PC, so a saved end is kept on this one.
+local function WallNow()
+    if type(_G.GetServerTime) == "function" then return _G.GetServerTime() end
+    if type(_G.time) == "function" then return _G.time() end
+    return nil
+end
+
 -- Seconds left of a start and duration (and the duration); 0 when ready or not a craft's cooldown.
 local function Left(start, duration)
     if not (F.Number(start) and F.Number(duration)) or start <= 0 or duration <= D.MIN_SECONDS then return 0, 0 end
     return math.max(0, start + duration - Now()), duration
 end
 
--- The game can report 0 0 ("ready") for a craft whose cooldown is running, at least in the first moments after a login (the human saw "is ready!" for a
+-- The game can report 0 0 ("ready") for a craft whose cooldown is running, at least in the first moments after a login ("is ready!" was shown for a
 -- Transmute with 8 h 40 m left; the cause is not seen, `/dpp cooldowns` prints the raw reading). So when a reading is cooling, its end is saved
--- (F.db.cdEnds, per character, GetTime's clock), and a later "ready" reading that comes while that saved end is still ahead is not believed. A saved end
--- further ahead than its own duration (the clock restarted with the PC) is thrown away.
+-- (F.db.cdEnds, per character, on the real clock), and a later "ready" reading that comes while that saved end is still ahead is not believed. A saved end
+-- further ahead than its own duration is thrown away. The end is kept on the real clock (the server's time), so a restart of the PC changes nothing.
 local function Remember(key, left, duration)
-    if not F.db then return left end
+    local clock = WallNow()
+    if not (F.db and clock) then return left end   -- (no real clock: nothing is remembered, the reading stands as it is)
     if type(F.db.cdEnds) ~= "table" then F.db.cdEnds = {} end
     local who = (F.CharKey and F.CharKey() or "?") .. "|" .. key
-    if left > 0 then F.db.cdEnds[who] = { ends = Now() + left, dur = duration }; return left end
+    if left > 0 then F.db.cdEnds[who] = { ends = clock + left, dur = duration, wall = true }; return left end
     local saved = F.db.cdEnds[who]
-    if type(saved) == "table" and F.Number(saved.ends) and F.Number(saved.dur) then
-        local rest = saved.ends - Now()
+    if type(saved) == "table" and saved.wall == true and F.Number(saved.ends) and F.Number(saved.dur) then   -- (an end saved by an older build is on GetTime's clock: it is thrown away)
+        local rest = saved.ends - clock
         if rest > 60 and rest <= saved.dur + 60 then return rest end
         F.db.cdEnds[who] = nil
     end
@@ -58,11 +67,41 @@ local function SpellLeft(id)
     return Remember("s" .. id, left, duration)
 end
 
+-- The cooldown of the item as it lies in a bank slot (the bank container and the bank's bags), start and duration, or nil when there is none to read.
+-- C_Container.GetItemCooldown(itemID) is the item's own reading; an item that is only in the bank is read from its slot too (the Salt
+-- Shaker has to be readable with the bank open and while it is kept there).
+local function BankSlotCooldown(id)
+    local container = _G.C_Container
+    if not (F.Has(container, "GetContainerNumSlots") and F.Has(container, "GetContainerItemID") and F.Has(container, "GetContainerItemCooldown")) then return nil end
+    local bags = { F.Integer(_G.BANK_CONTAINER, -1, 0) and _G.BANK_CONTAINER or -1 }
+    local first = (F.Integer(_G.NUM_BAG_SLOTS, 0, 20) and _G.NUM_BAG_SLOTS or 4) + 1
+    local last = first + (F.Integer(_G.NUM_BANKBAGSLOTS, 0, 20) and _G.NUM_BANKBAGSLOTS or 7) - 1
+    for bag = first, last do bags[#bags + 1] = bag end
+    for _, bag in ipairs(bags) do
+        local slots = container.GetContainerNumSlots(bag)
+        if F.Integer(slots, 0, 1000) then
+            for slot = 1, slots do
+                if container.GetContainerItemID(bag, slot) == id then
+                    local start, duration = container.GetContainerItemCooldown(bag, slot)
+                    if type(start) == "table" then start, duration = start.startTime, start.duration end
+                    if F.Number(start) and F.Number(duration) then return start, duration end
+                end
+            end
+        end
+    end
+    return nil
+end
+
 local function ItemLeft(id)
     local start, duration
     if F.Has(_G.C_Container, "GetItemCooldown") then start, duration = _G.C_Container.GetItemCooldown(id)
     elseif F.Has(_G.C_Item, "GetItemCooldown") then start, duration = _G.C_Item.GetItemCooldown(id) end
+    if start == nil and duration == nil then return nil end   -- (no item cooldown call at all: unknown, never "ready")
     local left, length = Left(start, duration)
+    if left <= 0 and F.Owned(id) == 0 then   -- not carried (kept in the bank): the item's own reading may not see it, its slot does
+        local bankStart, bankDuration = BankSlotCooldown(id)
+        if bankStart then left, length = Left(bankStart, bankDuration) end
+    end
     return Remember("i" .. id, left, length)
 end
 
@@ -102,7 +141,7 @@ function D.Time(seconds)
     return minutes .. "m"
 end
 
--- The colour of a time left, the menu's palette (Style.lua; the human's rule 2026-11-28): READY in the title gold, 12 hours or less green,
+-- The colour of a time left, the menu's palette (Style.lua): READY in the title gold, 12 hours or less green,
 -- under 2 days orange, over 2 days red. Returns the colour code and its {r, g, b}.
 D.GOLD, D.GREEN, D.ORANGE, D.RED = { 1, 0.82, 0 }, { 0.35, 0.90, 0.35 }, { 1, 0.65, 0.20 }, { 1, 0.40, 0.40 }
 function D.Tone(seconds)
@@ -161,7 +200,7 @@ function D.AddTip(tip, prof)
 end
 
 -- The click: the Salt Shaker is used; Transmute: Arcanite or Mooncloth is crafted once (the recipe the entry names) when the cooldown is over, the
--- recipe is learned, the bags hold its materials and the profession's window is open. Seen in game (2026-11-28, human): C_TradeSkillUI.CraftRecipe
+-- recipe is learned, the bags hold its materials and the profession's window is open. Seen in game (2026-11-28): C_TradeSkillUI.CraftRecipe
 -- started a craft with the profession window open and did nothing with it closed, and `/cast <recipe name>` did nothing, so a closed window is
 -- opened and the click said to be repeated (a craft is asked for inside the click, FOR-0214). Using the item is C_Item.UseItemByName: whether an
 -- addon's click may call it is NOT seen (UseItemByName as a global does not exist, FOR-0218); without it the player is told to use the item from
@@ -172,6 +211,7 @@ function D.Click(prof)
     if type(_G.InCombatLockdown) == "function" and _G.InCombatLockdown() then F.Print("not in combat."); return false end
     if e.left > 0 then F.Print(e.name .. " is on cooldown: " .. D.Time(e.left) .. "."); return false end
     if e.item then
+        if F.Owned(e.item) == 0 then F.Print("the " .. e.name .. " is in your bank: take it out of the bank to use it."); return false end
         if not F.Has(_G.C_Item, "UseItemByName") then F.Print("this client has no function to use an item: use the " .. e.name .. " from your bags."); return false end
         _G.C_Item.UseItemByName(e.item)
         F.Print("using the " .. e.name .. ".")
@@ -223,16 +263,10 @@ end
 D.SOON = 30 * 60   -- seconds left that earn the "ready in" message
 D.seen = {}
 
--- The cooldowns of the OTHER characters (human request, 2026-12-04: "Taric Protector: [Mooncloth] is ready in 25m!" while playing another character).
+-- The cooldowns of the OTHER characters ("Taric Protector: [Mooncloth] is ready in 25m!" while playing another character).
 -- Each character saves when its running cooldowns end (F.db.cdAlts[character][entry] = { ends, result }) on the real clock (the server's time: GetTime
 -- is the PC's own and says nothing about another session), and whichever character is played says the 30-minute and the ready notices for the others,
 -- once each. A cooldown a character sees ready is dropped from its record (that character says it itself).
-local function WallNow()
-    if type(_G.GetServerTime) == "function" then return _G.GetServerTime() end
-    if type(_G.time) == "function" then return _G.time() end
-    return nil
-end
-
 -- Saves this character's record of one entry: its end while it cools, nothing once it is ready (e is nil: not learned or not held now).
 function D.Save(key, e)
     local wall, me = WallNow(), F.CharKey and F.CharKey()
@@ -264,7 +298,7 @@ function D.CheckOthers()
                 F.db.cdAlts[who] = nil
             else
                 for key, rec in pairs(mine) do
-                    if type(rec) ~= "table" or not F.Number(rec.ends) then
+                    if type(rec) ~= "table" or not F.Number(rec.ends) or not F.Integer(rec.result, 1, 2147483647) then
                         mine[key] = nil
                     else
                         local left = rec.ends - wall
@@ -293,9 +327,15 @@ function D.Check()
             if e.left > 0 and e.left <= D.SOON then
                 -- 30 minutes or less to go: "[item] is ready in 25m!", ONCE per cooldown, also across a /reload and a relog: the moment this cooldown
                 -- ends (GetTime's clock, which a reload keeps) is saved per character, and a cooldown with the same end (within a minute) is not said again.
-                if e.result and D.NewNotice(key, e.left) then
+                -- (the notice is also kept in this character's record for the others: a character that already said it for this one's cooldown, and this one
+                -- saying it when it is played, are one notice, not two)
+                local me = F.CharKey and F.CharKey()
+                local rec = F.db and type(F.db.cdAlts) == "table" and me and type(F.db.cdAlts[me]) == "table" and F.db.cdAlts[me][key] or nil
+                local said = type(rec) == "table" and rec.soon == true
+                if e.result and D.NewNotice(key, e.left) and not said then
                     F.Print(D.ItemText(e.result) .. F.Style.Paint(F.Style.GREEN, " is ready in " .. D.Time(e.left) .. "!"))
                 end
+                if type(rec) == "table" then rec.soon = true end
                 D.seen[key] = "soon"
             elseif e.left > 0 then D.seen[key] = "cooling"
             elseif D.seen[key] ~= "ready" then
@@ -372,7 +412,9 @@ function D.Debug()
             if entry.item then
                 local start, duration
                 if F.Has(_G.C_Container, "GetItemCooldown") then start, duration = _G.C_Container.GetItemCooldown(entry.item) end
-                F.Print(prof .. " " .. entry.name .. " item " .. entry.item .. ": start " .. tostring(start) .. ", duration " .. tostring(duration))
+                local bankStart, bankDuration = BankSlotCooldown(entry.item)
+                F.Print(prof .. " " .. entry.name .. " item " .. entry.item .. ": start " .. tostring(start) .. ", duration " .. tostring(duration)
+                    .. "; in the bags " .. tostring(F.Owned(entry.item)) .. ", bank slot reading " .. (bankStart and (tostring(bankStart) .. " " .. tostring(bankDuration)) or "none"))
             else
                 local recipes = F.RecipesOf(F.Char(), prof) or {}
                 for _, id in ipairs(entry.spells) do

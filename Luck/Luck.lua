@@ -138,7 +138,7 @@ local function Migrate(entry)
 end
 L.Migrate = Migrate   -- (tests)
 
--- THE LEDGER (human decision 2026-12-04, Codex design review): the money tracking is a record of the gold really spent and gained, fixed at the time of
+-- THE LEDGER (Codex design review): the money tracking is a record of the gold really spent and gained, fixed at the time of
 -- each craft and never recomputed from an average or from today's price. The data saved before it (entry.ranks, entry.mats, entry.res) is the OLD data: it is
 -- never written to again, never deleted, and is shown only when the window's "Old data" box is ticked (F.db.luckOld, default off), merged with the new.
 -- A craft writes to entry.ledger = { ranks = { [rank] = bucket }, mats = {}, res = {} }. A bucket (per rank) holds, all copper unless it says units:
@@ -181,7 +181,7 @@ local BUCKET_COUNTS = { "c", "x", "o", "k", "u", "mk", "hk", "kn", "hn" }
 local BUCKET_MONEY = { "sp", "so", "g", "e", "mp", "mo", "mq", "hp", "ho", "hq", "hg", "kt", "ht" }
 
 -- `seconds`: the casting time of a craft being added. A ledger bucket saved before the times were kept (kt or ht is nil) gets them from its crafts at this time, once:
--- an estimate, so the seconds of the old crafts are not missing from the per-hour figure (human report 2026-12-04: 1304 g/hr for about 90).
+-- an estimate, so the seconds of the old crafts are not missing from the per-hour figure (observed 2026-12-04: 1304 g/hr for about 90).
 local function Bucket(entry, rank, seconds)
     local ranks = Led(entry).ranks
     local b = ranks[rank]
@@ -263,6 +263,9 @@ local function AddMaterials(entry, used)
     for _, line in ipairs(used) do
         local m = mats[line.id]
         if type(m) ~= "table" then m = { n = 0, c = 0, m = 0 }; mats[line.id] = m end
+        if not F.Number(m.n) then m.n = 0 end   -- (a saved line with a missing or bad field starts over: it never stops a craft being counted)
+        if not F.Number(m.c) then m.c = 0 end
+        if not F.Number(m.m) then m.m = 0 end
         m.n, m.c, m.m = m.n + line.units, m.c + line.copper, m.m + line.market
     end
 end
@@ -284,8 +287,8 @@ end
 -- The units crafted, with what they cost, waiting to be sold (F.db.crafted[item ID] = { { q = units, p = purchased copper, o = own copper }, ... }, oldest first;
 -- p is nil for a craft whose cost was unknown). A craft adds a lot; a sale of the item at the auction house takes its units from the oldest lots (first in first
 -- out), so the crafting cost of a sale is the cost of the units that really were sold, fixed when the sale is taken and never an average (Sales.lua OnTake).
--- At most MAX_CRAFTED_LOTS lots an item; past that the two oldest are added together.
-local MAX_CRAFTED_LOTS = 300
+-- At most MAX_CRAFTED_LOTS lots an item; past that the two neighbouring lots of the same kind (both with a known cost, or both without) whose unit costs are closest are added together.
+local MAX_CRAFTED_LOTS = 1000
 
 local function PushCrafted(out, units, paid, own)
     if not (F.db and F.Integer(out, 1, MAX) and F.Integer(units, 1, MAX)) then return end
@@ -294,12 +297,26 @@ local function PushCrafted(out, units, paid, own)
     if type(list) ~= "table" then list = {}; F.db.crafted[out] = list end
     list[#list + 1] = { q = units, p = paid, o = paid and own or nil }
     while #list > MAX_CRAFTED_LOTS do
-        local a, b = list[1], list[2]
+        local at, gap   -- the two neighbours of the same kind (both known or both unknown) whose unit costs are closest; a known cost is never mixed with an unknown one
+        for index = 1, #list - 1 do
+            local a, b = list[index], list[index + 1]
+            if (a.p ~= nil) == (b.p ~= nil) then
+                local difference = 0
+                if a.p ~= nil and F.Number(a.p) and F.Number(b.p) and a.q > 0 and b.q > 0 then
+                    local ua, ub = a.p / a.q, b.p / b.q
+                    difference = math.abs(ua - ub) / math.max(ua, ub, 1e-9)
+                end
+                if not gap or difference < gap then at, gap = index, difference end
+            end
+        end
+        local a, b = list[at or 1], list[(at or 1) + 1]   -- (strictly alternating: the two oldest become one lot of no known cost; the units are never dropped, so the order of the rest holds)
         a.q = a.q + b.q
-        if a.p ~= nil and b.p ~= nil then a.p, a.o = a.p + b.p, (a.o or 0) + (b.o or 0) else a.p, a.o = nil, nil end
-        table.remove(list, 2)
+        if at and a.p ~= nil then a.p, a.o = a.p + b.p, (a.o or 0) + (b.o or 0) else a.p, a.o = nil, nil end
+        table.remove(list, (at or 1) + 1)
     end
 end
+
+L.PushCrafted = PushCrafted   -- (so the tests can reach the lot cap)
 
 -- A sale of `units` of an item: takes them from the oldest lots. Returns { units = how many had a known cost, p = their purchased copper, o = their own copper }.
 function L.TakeCrafted(out, units)
@@ -313,10 +330,11 @@ function L.TakeCrafted(out, units)
             table.remove(list, 1)
         else
             local n = math.min(lot.q, left)
-            if lot.p ~= nil then
+            if F.Number(lot.p) and lot.p >= 0 then   -- (a saved lot with a bad cost counts as a unit with no cost, never an error)
+                local own = F.Number(lot.o) and lot.o or 0
                 local share = n / lot.q
-                result.units, result.p, result.o = result.units + n, result.p + lot.p * share, result.o + (lot.o or 0) * share
-                lot.p, lot.o = lot.p - lot.p * share, lot.o and (lot.o - lot.o * share) or nil
+                result.units, result.p, result.o = result.units + n, result.p + lot.p * share, result.o + own * share
+                lot.p, lot.o = lot.p - lot.p * share, lot.o ~= nil and (own - own * share) or nil
             end
             lot.q = lot.q - n
             left = left - n
@@ -865,13 +883,11 @@ function L.BagsChanged()
     local now = Snapshot()
     local seen = lastSentAt and GetTime() - lastSentAt < 8   -- a Disenchant cast was just seen: the cast events handle this piece
     if lastBags and not seen then
+        -- by the totals of each item, as FindByRemoval does: a piece moved from one slot to another is not a piece that left
         local gone, found = nil, 0
-        for key, item in pairs(lastBags) do
-            local at = now[key]
-            if (not at or at.id ~= item.id or at.count < item.count) and IsGear(item.id) then
-                if gone ~= item.id then found = found + 1 end
-                gone = item.id
-            end
+        local was, total = Totals(lastBags), Totals(now)
+        for id, count in pairs(was) do
+            if (total[id] or 0) < count and IsGear(id) then gone, found = id, found + 1 end
         end
         if found == 1 then recentGone = { id = gone, time = GetTime() } end
     end
@@ -914,7 +930,8 @@ local function Count(p)
         bucket.c = bucket.c + 1
         if price then
             bucket.k = bucket.k + 1
-            bucket.kt, bucket.kn = bucket.kt + F.CraftSeconds(L.DE_BASE + p.id), bucket.kn + 1
+            p.seconds = F.CraftSeconds(L.DE_BASE + p.id)
+            bucket.kt, bucket.kn = bucket.kt + p.seconds, bucket.kn + 1
             if paid then bucket.sp = bucket.sp + price else bucket.so = bucket.so + price end
         else
             bucket.u = bucket.u + 1
@@ -946,6 +963,7 @@ local function Attribute(p, id, quantity)
                 bucket.g = bucket.g + value
             else   -- a result with no price: this disenchant leaves the money figures, what it had added so far with it
                 bucket.k, bucket.u = math.max(0, bucket.k - 1), bucket.u + 1
+                bucket.kt, bucket.kn = math.max(0, bucket.kt - (p.seconds or 0)), math.max(0, bucket.kn - 1)   -- (its time leaves with it)
                 bucket.sp, bucket.so = math.max(0, bucket.sp - (p.spentPaid or 0)), math.max(0, bucket.so - (p.spentOwn or 0))
                 bucket.g = math.max(0, bucket.g - (p.gained or 0))
             end

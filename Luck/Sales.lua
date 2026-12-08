@@ -25,7 +25,7 @@ local S = {}
 F.Sales = S
 
 S.session = {}
-S.counts = { posts = 0, created = 0, sold = 0, returned = 0, dropped = 0 }   -- for /dpp status
+S.counts = { posts = 0, created = 0, sold = 0, returned = 0, dropped = 0, guessedUnits = 0, noDeposit = 0 }   -- for /dpp status
 S.pending = {}        -- posts waiting for the game to say they went through: { name, id, units, deposit, time }
 local MAX = 2147483647
 local CONFIRM_WAIT = 4
@@ -92,9 +92,15 @@ local function Add(name, id, fields)
                 -- Units that came back unsold (cancel, expiry) and are put up again are one unit listed twice, not two units
                 --. They are counted
                 -- in r instead; the deposit and the auction still count in full, they were really paid.
-                local back = math.max(0, Total(entry, "e") - Total(entry, "r"))
-                local again = math.min(value, back)
+                -- units that came back are relisted from the new events' own returns first, then from the old ones; `ro` counts the relists that used an OLD return,
+                -- so the new events alone can show them as listed when the old data is hidden (Aggregate)
+                local backNew = math.max(0, Num(new.e) - (Num(new.r) - Num(new.ro)))
+                local backOld = math.max(0, Num(entry.e) - Num(entry.r) - Num(new.ro))
+                local fromNew = math.min(value, backNew)
+                local fromOld = math.min(value - fromNew, backOld)
+                local again = fromNew + fromOld
                 new.r = Num(new.r) + again
+                if fromOld > 0 then new.ro = Num(new.ro) + fromOld end
                 new.p = Num(new.p) + (value - again)
             else
                 new[key] = Num(new[key]) + value
@@ -179,8 +185,23 @@ function S.Adjust(scope, name, units, money)
     if type(entry) ~= "table" then return false end
     if not (F.Integer(units, 1, 100000) and F.Number(money) and money >= 0) then return false end
     if type(entry.n) ~= "table" then entry.n = {} end
-    entry.n.s = Num(entry.n.s) + units   -- (a new event: its cost is not fixed, see Aggregate)
+    entry.n.s = Num(entry.n.s) + units
     entry.n.m = Num(entry.n.m) + math.floor(money + 0.5)
+    -- the units sold take their cost from the oldest crafted units, like any sale (Luck.lua TakeCrafted), so they cannot be costed again by the next sale
+    -- (the lots are account-wide: the same correction made again in another scope, a minute or so later, is the same sale and uses the same units, not new ones)
+    local id = F.Integer(entry.id, 1, MAX) and entry.id or ResolveID(name)
+    local now = GetTime()
+    local last = S.lastAdjust
+    local took
+    if last and last.name == Clean(name) and last.units == units and last.money == money and last.scope ~= scope and now - last.time <= 120 then
+        took = last.took
+    else
+        took = F.Luck and F.Luck.TakeCrafted and F.Luck.TakeCrafted(id, units) or nil
+    end
+    S.lastAdjust = { name = Clean(name), units = units, money = money, scope = scope, time = now, took = took }
+    if took and took.units > 0 then
+        entry.n.fp, entry.n.fo, entry.n.fu = Num(entry.n.fp) + took.p, Num(entry.n.fo) + took.o, Num(entry.n.fu) + took.units
+    end
     return true
 end
 
@@ -215,7 +236,7 @@ function S.OnPost(kind, location, duration, quantity)
     elseif kind == "item" and F.Has(auction, "CalculateItemDeposit") then
         deposit = auction.CalculateItemDeposit(location, duration, quantity)
     end
-    if not (F.Number(deposit) and deposit >= 0) then deposit = 0 end
+    if not (F.Number(deposit) and deposit >= 0) then deposit = 0; S.counts.noDeposit = S.counts.noDeposit + 1 end   -- (no deposit could be read: it is not on record, and /dpp status says how often)
     local name = ItemName(location, id)
     if not name then
         S.counts.dropped = S.counts.dropped + 1
@@ -332,14 +353,20 @@ function S.OnTake(index, what, slot)
     if money > 0 and type(GetInboxInvoiceInfo) == "function" then
         local invoiceType, itemName, _, _, _, deposit, _, _, _, _, count = GetInboxInvoiceInfo(index)
         if invoiceType == "seller" and F.String(itemName) then
-            local units = F.Integer(count, 1, MAX) and count or 1
+            local units = F.Integer(count, 1, MAX) and count or nil
+            if not units then   -- (the invoice gave no count: the one in the subject, "(79)", else one unit; /dpp status counts the guesses)
+                local shown = tonumber(subject:match("%((%d+)%)%s*$"))
+                units = F.Integer(shown, 1, MAX) and shown or 1
+                S.counts.guessedUnits = S.counts.guessedUnits + 1
+            end
             taken[key] = true
             -- the crafting cost of these units is fixed NOW, from the oldest crafted units still unsold (Luck.lua TakeCrafted: first in first out), as two parts,
             -- purchased and own (fp, fo) over the units that had a known cost (fu); later crafts and procs never rewrite it
             local fields = { s = units, m = money }
-            local taken = F.Luck and F.Luck.TakeCrafted and F.Luck.TakeCrafted(IdFor(itemName), units) or nil
-            if taken and taken.units > 0 then fields.fp, fields.fo, fields.fu = taken.p, taken.o, taken.units end
-            Add(itemName, IdFor(itemName), fields)
+            local itemID = IdFor(itemName) or ResolveID(Clean(itemName))   -- (a sale posted before the addon watched has no row yet: its item is looked up)
+            local took = F.Luck and F.Luck.TakeCrafted and F.Luck.TakeCrafted(itemID, units) or nil
+            if took and took.units > 0 then fields.fp, fields.fo, fields.fu = took.p, took.o, took.units end
+            Add(itemName, itemID, fields)
             S.counts.sold = S.counts.sold + 1
             if F.LuckUI and F.LuckUI.IsShown() then F.LuckUI.Refresh() end
             return "sold"
@@ -394,20 +421,24 @@ function S.Aggregate(scope, keep, costOf)
                 local value = (old and Num(entry[key]) or 0) + Num(new[key])
                 return value >= 0 and value or 0
             end
-            if N("p") + N("a") + N("s") + N("m") + N("e") + N("d") > 0 then
+            -- units put up again from a return of the OLD data (new ro): with the old data hidden they are listed units of the new events
+            local relisted = old and 0 or Num(new.ro)
+            if N("p") + relisted + N("a") + N("s") + N("m") + N("e") + N("d") > 0 then
                 if not F.Integer(entry.id, 1, MAX) then
                     local found = ResolveID(name)
                     if found then entry.id = found end   -- kept, so the icon is there next time without another search
                 end
                 -- o: units that came back and are not up again; r: units put up again after coming back (not in c a second time)
-                local item = { id = name, name = name, prof = "auction", c = N("p"), a = N("a"), x = N("s"), o = math.max(0, N("e") - N("r")), r = N("r"),
+                local item = { id = name, name = name, prof = "auction", c = N("p") + relisted, a = N("a"), x = N("s"), o = math.max(0, N("e") - N("r") + relisted), r = N("r") - relisted,
                     d = N("d"), m = N("m"), out = F.Integer(entry.id, 1, MAX) and entry.id or nil }
                 item.net = item.m - item.d
                 -- the crafting cost of the units sold: fixed when each sale was taken (fp, fo over fu units, new events), the old fixed cost (cc over cu, merged only with the
                 -- old data) and, for the old data's other units, the live average (an estimate, only while the old data is merged). A unit with none is not costed.
-                local newUnits = math.min(Num(new.fu), item.x)
-                local oldUnits = old and math.min(Num(entry.cu), item.x - newUnits) or 0
-                local liveUnits = old and (item.x - newUnits - oldUnits) or 0
+                -- (a new sale with no lot stays uncosted: it is never priced at today's average, that would rewrite a past event)
+                local newUnits = math.min(Num(new.fu), Num(new.s))
+                local oldSold = old and Num(entry.s) or 0
+                local oldUnits = old and math.min(Num(entry.cu), oldSold) or 0
+                local liveUnits = old and (oldSold - oldUnits) or 0
                 item.unitCost = costOf and costOf(name, item.out) or nil
                 local live = (liveUnits > 0 and item.unitCost) and math.floor(item.unitCost * liveUnits + 0.5) or 0
                 item.crafting = Num(new.fp) + (own and Num(new.fo) or 0) + (old and oldUnits > 0 and Num(entry.cc) or 0) + live
@@ -466,6 +497,7 @@ end
 -- A line for /dpp status.
 function S.StatusText()
     local c = S.counts
-    return string.format("AH sales: %d of 5 hook(s) installed; this session %d post(s) seen, %d counted as created, %d not counted, %d sale mail(s) and %d returned mail(s) read; the creation event %s.",
-        #S.Hooked(), c.posts, c.created, c.dropped, c.sold, c.returned, (F.db and F.db.salesCreatedSeen) and "has been seen" or "not seen yet")
+    return string.format("AH sales: %d of 5 hook(s) installed; this session %d post(s) seen, %d counted as created, %d not counted, %d sale mail(s) and %d returned mail(s) read; the creation event %s.%s",
+        #S.Hooked(), c.posts, c.created, c.dropped, c.sold, c.returned, (F.db and F.db.salesCreatedSeen) and "has been seen" or "not seen yet",
+        (c.guessedUnits > 0 or c.noDeposit > 0) and string.format(" Guessed: %d sale(s) with no unit count (taken as one), %d post(s) with no deposit (taken as 0).", c.guessedUnits, c.noDeposit) or "")
 end

@@ -47,6 +47,50 @@ function M.Player()
     return map, world
 end
 
+-- What a visit teaches (the data is the Wowhead list, and a game can differ from it): a vendor the data gives a material but whose window did not
+-- list it is remembered in F.db.vendorMissing[npc id][item id] and left out of M.For from then on; a later visit that does list it takes the note away.
+-- Only a window with at least one row counts (an empty list is a window not loaded yet). Runs once per visit, from V.OnMerchantShow.
+local function NpcID(guid)
+    if type(guid) ~= "string" then return nil end
+    local parts = {}
+    for part in guid:gmatch("[^-]+") do parts[#parts + 1] = part end
+    if parts[1] ~= "Creature" and parts[1] ~= "Vehicle" then return nil end
+    return tonumber(parts[6])
+end
+
+function M.Learn()
+    local data, db = F.MATERIAL_VENDORS, F.db
+    if not (F.Table(data) and F.Table(data.items) and F.Table(db)) then return 0 end
+    if type(_G.UnitGUID) ~= "function" or type(_G.GetMerchantNumItems) ~= "function" or type(_G.GetMerchantItemID) ~= "function" then return 0 end
+    local npc = NpcID(_G.UnitGUID("npc"))
+    local count = _G.GetMerchantNumItems()
+    if not (npc and data.npcs[npc] and F.Integer(count, 1, 1000)) then return 0 end
+    local stocked = {}
+    for index = 1, count do
+        local id = _G.GetMerchantItemID(index)
+        if not F.Integer(id, 1, 2147483647) then return 0 end   -- (a row the client has not given yet: the window is not complete, nothing is learned from it)
+        stocked[id] = true
+    end
+    local changed = 0
+    for itemID, rows in pairs(data.items) do
+        for _, row in ipairs(rows) do
+            if row[1] == npc then
+                local missing = F.Table(db.vendorMissing) and F.Table(db.vendorMissing[npc]) and db.vendorMissing[npc][itemID] == true
+                if not stocked[itemID] and not missing then
+                    db.vendorMissing = F.Table(db.vendorMissing) and db.vendorMissing or {}
+                    db.vendorMissing[npc] = F.Table(db.vendorMissing[npc]) and db.vendorMissing[npc] or {}
+                    db.vendorMissing[npc][itemID] = true
+                    changed = changed + 1
+                elseif stocked[itemID] and missing then
+                    db.vendorMissing[npc][itemID] = nil
+                    changed = changed + 1
+                end
+            end
+        end
+    end
+    return changed
+end
+
 -- The vendors that sell `itemID` to this character's side, nearest first: { id, npc, cost, limited, distance (yards, nil when unknown),
 -- sameZone }. The ones with a distance come first, then the one in the player's zone, then the cheapest. Empty for a material no vendor sells.
 function M.For(itemID)
@@ -59,7 +103,8 @@ function M.For(itemID)
     local out = {}
     for _, row in ipairs(sold) do
         local npc = data.npcs[row[1]]
-        if npc and (not npc.side or not side or npc.side == side) then
+        local gone = F.Table(F.db) and F.Table(F.db.vendorMissing) and F.Table(F.db.vendorMissing[row[1]]) and F.db.vendorMissing[row[1]][itemID] == true
+        if npc and not gone and (not npc.side or not side or npc.side == side) then
             local entry = { id = row[1], npc = npc, cost = row[2], limited = row[3] == true, sameZone = map ~= nil and npc.map == map }
             local world = mine and VendorWorld(row[1], npc)
             if world and world[1] == mine[1] then

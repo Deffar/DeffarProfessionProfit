@@ -38,9 +38,8 @@ SetBarRows(3)
 local GOLD, TEXT, GREY = {1, 0.82, 0}, {0.90, 0.90, 0.92}, {0.70, 0.70, 0.73}
 local GREEN, RED, ORANGE = {0.35, 0.90, 0.35}, {1, 0.40, 0.40}, {1, 0.65, 0.20}
 local DIVIDER = {0.30, 0.30, 0.30}
--- Forever Delete Junk's flat look: rows alternate between two dark shades, tabs have no border.
-local ROW, ROWALT = {0.035, 0.035, 0.04, 0.9}, {0.065, 0.065, 0.073, 1}
-local TAB_BAR, TAB_ON, TAB_HOVER = {0.035, 0.035, 0.04, 1}, {0.085, 0.07, 0.02, 1}, {0.07, 0.07, 0.075, 1}
+-- Forever Delete Junk's flat look: rows alternate between two dark shades (F.Style.Background: DPP's black or TSM's teal-black), tabs have no border.
+local TAB_ON, TAB_HOVER = {0.085, 0.07, 0.02, 1}, {0.07, 0.07, 0.075, 1}   -- (the tab bar's own colour is F.Style.Background().tabBar)
 local QUALITY = F.Style.QUALITY   -- (Style.lua: the colours the windows share)
 local UNKNOWN_ICON = "Interface\\Icons\\INV_Misc_QuestionMark"
 
@@ -50,10 +49,18 @@ local COLS = {
     { key = "stat",   head = "Stat",      sort = "stat" },      -- Cooking, when the Effect box names a stat: how much of it each food gives
     { key = "tier",   head = "Tier",      sort = "tier" },      -- the camp tier of the stations the recipe needs: T1, T2, T3 (not on the Enchanting tab)
     { key = "mats",   head = "Materials", sort = "mats" },
-    { key = "vendor", head = "Vendor",    sort = "vendor" },
-    { key = "ah",     head = "AH",        sort = "ah", optional = true },
-    { key = "profit", head = "Profit",    sort = "profit" },
-    { key = "hour",   head = "Profit/hr", sort = "hour" },
+    { key = "vendor", head = "Vendor",    sort = "vendor", solo = true },
+    { key = "ah",     head = "AH",        sort = "ah", optional = true, solo = true },
+    { key = "profit", head = "Profit",    sort = "profit", solo = true },
+    { key = "hour",   head = "Profit/hr", sort = "hour", solo = true },
+    -- "Compare" (the Value row): these four replace the Vendor, AH, Profit and Profit/hr columns, so the vendor and the auction house are side by side
+    { key = "vprofit", head = "Vendor profit", sort = "vprofit", compare = true },
+    { key = "vhour",   head = "Vendor /hr",    sort = "vhour",   compare = true },
+    { key = "aprofit", head = "AH profit",     sort = "aprofit", compare = true },
+    { key = "ahour",   head = "AH /hr",        sort = "ahour",   compare = true },
+    -- in the TSM view (TSM is the price source, not on the Enchanting tab), with or without Compare: how well the result sells (TSM's region sold a day, and its sale rate)
+    { key = "sold",    head = "Sold/day",      sort = "sold",    tsm = true },
+    { key = "rate",    head = "Sale %",        sort = "rate",    tsm = true },
     { key = "margin", head = "Margin",    sort = "margin" },
     { key = "odds",   head = "Odds",      sort = "odds" },      -- the Enchanting tab only: the chance one disenchant pays
     { key = "rank",   head = "Needs",     sort = "rank" },
@@ -165,9 +172,15 @@ local function SetReady(button, ready)
     PaintButton(button)
 end
 
+-- The X that closes a window: an earthy red label (Style.lua RUST), the same in every window of the addon (the buttons keep the flat look otherwise).
+function U.CloseStyle(button)
+    button.accent = F.Style.RUST
+    PaintButton(button)
+end
+
 -- A flat tab (Forever Delete Junk's PaintFlat): grey text on the bar, gold text on a warm fill with a gold underline when selected.
 local function PaintTab(tab)
-    local fill, text = TAB_BAR, GREY
+    local fill, text = F.Style.Background().tabBar, GREY
     if tab.selected then fill, text = TAB_ON, GOLD end
     if tab.hover and not tab.selected then fill, text = TAB_HOVER, TEXT end
     Color(tab.fill, fill)
@@ -205,7 +218,8 @@ local function MakeTabStrip(frame, onSelect, keys)
     strip:SetPoint("TOPLEFT", frame, "TOPLEFT", 1, -TAB_Y)
     strip:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -1, -TAB_Y)
     strip:SetHeight(TAB_H)
-    Color(strip, TAB_BAR)
+    Color(strip, F.Style.Background().tabBar)
+    frame.tabStrip = strip   -- (recoloured by the window's Refresh when the background changes)
     local rule = frame:CreateTexture(nil, "ARTWORK")
     rule:SetPoint("TOPLEFT", frame, "TOPLEFT", 0, -(TAB_Y + TAB_H))
     rule:SetPoint("TOPRIGHT", frame, "TOPRIGHT", 0, -(TAB_Y + TAB_H))
@@ -292,7 +306,7 @@ local function ShowControlTip(owner, tip)
     if type(GameTooltip) ~= "table" or not tip then return end
     if type(tip) == "function" then tip = tip() end
     local St = F.Style
-    GameTooltip:SetOwner(owner, "ANCHOR_CURSOR_RIGHT")
+    if not F.TipOwner(owner, "ANCHOR_CURSOR_RIGHT") then return end
     GameTooltip:ClearLines()
     if type(tip) == "string" then
         GameTooltip:AddLine(tip, 1, 1, 1, true)
@@ -373,6 +387,62 @@ end
 local function SellAH() return F.db ~= nil and F.db.sellAH == true end
 local function SellDE() return F.SellDE() end
 
+-- "Hide same buffs" (db.hideDear, Cooking; first named "Hide dear food"): the foods a cheaper one with the same buff makes pointless. Foods are grouped by what their tooltip gives, every stat with
+-- its amount (+40 Attack Power is one step, +20 another: a food never hides one of another step); inside a group, the foods whose auction house price is more than
+-- 10% above the cheapest one are hidden (a 27s55c food and a 4s28c one with the same Attack Power, nobody buys the dear one). A food with no
+-- AH price, or whose tooltip is not loaded yet, is never hidden and never the cheapest. Returns { [row] = true } for the hidden ones.
+U.DEAR_GAP = 1.10
+function U.DearFoods(list)
+    local groups, dear = {}, {}
+    for _, row in ipairs(list) do
+        local out = row.recipe and row.recipe.out
+        local price = out and F.AuctionPrice(out)
+        local set = price and price > 0 and F.Effects.Of(out) or nil
+        if set then
+            local parts = {}
+            for _, entry in ipairs(F.Effects.CATEGORIES) do
+                if entry.words and set[entry.key] then
+                    local amount = F.Effects.Amount(out, entry.key)
+                    if amount then parts[#parts + 1] = entry.key .. ":" .. amount end
+                end
+            end
+            if #parts > 0 then
+                local key = table.concat(parts, ",")
+                local group = groups[key]
+                if not group then group = { cheapest = price, rows = {} }; groups[key] = group end
+                group.rows[#group.rows + 1] = { row = row, price = price }
+                if price < group.cheapest then group.cheapest = price end
+            end
+        end
+    end
+    for _, group in pairs(groups) do
+        for _, entry in ipairs(group.rows) do
+            if entry.price > group.cheapest * U.DEAR_GAP then dear[entry.row] = true end
+        end
+    end
+    return dear
+end
+
+-- "Compare" is on and applies: a recipe tab (not Enchanting) valued by a vendor or the auction house (not by disenchanting).
+local function Comparing() return F.db ~= nil and F.db.compare == true and not state.de and not SellDE() end
+
+-- The sort key a saved one means now: the compare columns stand in for the plain Profit columns and the other way round.
+-- The TSM view: TSM is the price source (not the Enchanting tab); its two columns are on unless the settings window's TSM page switched them off.
+local function TsmView() return F.Prices.Addon() == "tsm" and not state.de end
+local function TsmColumns() return TsmView() and not (F.db and F.db.tsmColumns == false) end
+
+local function SortKeyFor(key)
+    if (key == "sold" or key == "rate") and not TsmColumns() then key = "profit" end   -- (those columns are not there: sort by profit)
+    if Comparing() then
+        if key == "profit" or key == "vendor" or key == "ah" then return "vprofit" end
+        if key == "hour" then return "vhour" end
+    else
+        if key == "vprofit" or key == "aprofit" then return "profit" end
+        if key == "vhour" or key == "ahour" then return "hour" end
+    end
+    return key
+end
+
 local function SortKey(row, key)
     local ev = row.ev
     if key == "name" then return (row.name or ""):lower() end
@@ -382,6 +452,12 @@ local function SortKey(row, key)
         if state.de or SellAH() or SellDE() then return row.vendorValue end
         return row.ahValue
     end
+    if key == "sold" then return row.sold end
+    if key == "rate" then return row.rate end
+    if key == "vprofit" then return row.evV and row.evV.profit or nil end
+    if key == "vhour" then return row.evV and row.evV.perHour or nil end
+    if key == "aprofit" then return row.evA and row.evA.profit or nil end
+    if key == "ahour" then return row.evA and row.evA.perHour or nil end
     if key == "profit" then return ev.profit end
     if key == "hour" then return ev.perHour end
     if key == "margin" then return ev.margin end
@@ -396,9 +472,49 @@ local function SortKey(row, key)
     return nil
 end
 
+-- Two columns ranked together (Shift-click a second heading): each column ranks the rows by its own figure and direction (equal figures share
+-- a rank), the rows go by the two ranks added up with the FIRST column counting double (U.TOGETHER_WEIGHT: "sale % should weigh more"), the first column's
+-- rank breaks a tie, then the name. A row with no figure in either column sinks.
+U.TOGETHER_WEIGHT = 2
+local function RankTogether(list, key, desc, second, desc2)
+    local function Ranks(column, descending)
+        local order = {}
+        for _, row in ipairs(list) do
+            if SortKey(row, column) ~= nil then order[#order + 1] = row end
+        end
+        table.sort(order, function(a, b)
+            local x, y = SortKey(a, column), SortKey(b, column)
+            if x == y then return a.name < b.name end
+            if descending then return x > y end
+            return x < y
+        end)
+        local rank, last, lastRank = {}, nil, 0
+        for index, row in ipairs(order) do
+            local value = SortKey(row, column)
+            if value ~= last then lastRank, last = index, value end
+            rank[row] = lastRank
+        end
+        return rank
+    end
+    local first, other = Ranks(key, desc), Ranks(second, desc2)
+    local score = {}
+    for _, row in ipairs(list) do
+        if first[row] and other[row] then score[row] = first[row] * U.TOGETHER_WEIGHT + other[row] end
+    end
+    table.sort(list, function(a, b)
+        local x, y = score[a], score[b]
+        if x == nil and y == nil then return a.name < b.name end
+        if x == nil then return false end
+        if y == nil then return true end
+        if x ~= y then return x < y end
+        if first[a] ~= first[b] then return first[a] < first[b] end
+        return a.name < b.name
+    end)
+end
+
 local function Arrange(list)
     local db = F.db
-    local key, desc = db.sort or "profit", db.sortDesc ~= false
+    local key, desc = SortKeyFor(db.sort or "profit"), db.sortDesc ~= false
     if key == "rank" and not state.proc then key = "profit" end   -- the rank column only exists where there is a rank
     if (key == "odds" or key == "level") and not state.de then key = "profit" end
     if key == "stat" and not state.effect then key = "profit" end   -- (no stat chosen: the column is not there)
@@ -407,8 +523,14 @@ local function Arrange(list)
            -- and nothing is crafted on the Enchanting tab
     -- With a stat chosen and the list sorted by it, a Shift-click on another heading sorts the foods that tie on the stat (db.sort2)
     local key2 = (key == "stat" and state.effect and db.sort2 and db.sort2 ~= "stat") and db.sort2 or nil
+    if key2 then key2 = SortKeyFor(key2) end
     if key2 == "rank" and not state.proc then key2 = nil end
     local desc2 = db.sort2Desc ~= false
+    -- no stat in charge: a second heading chosen with Shift ranks together with the first (RankTogether)
+    local second = (key ~= "stat" and db.sort2) and SortKeyFor(db.sort2) or nil
+    if second == key or second == "name" or key == "name" or (second == "rank" and not state.proc) or ((second == "odds" or second == "level") and not state.de)
+        or (second == "stat" and not state.effect) or ((second == "hour" or second == "tier") and state.de) or (second == "tier" and db.showTierColumn == false) then second = nil end
+    if second then RankTogether(list, key, desc, second, desc2); return end
     local function Tie(a, b)
         if key2 then
             local u, v = SortKey(a, key2), SortKey(b, key2)
@@ -441,8 +563,8 @@ local DIM_GOLD = {0.72, 0.60, 0.16}   -- the second sort's heading (a stat sorte
 
 local function HeadingColor(sortKey)
     local db = F.db
-    if (db and (db.sort or "profit") or "profit") == sortKey then return GOLD end
-    if db and state.effect and db.sort == "stat" and db.sort2 == sortKey then return DIM_GOLD end
+    if (db and SortKeyFor(db.sort or "profit") or "profit") == sortKey then return GOLD end
+    if db and db.sort2 and SortKeyFor(db.sort2) == sortKey and sortKey ~= SortKeyFor(db.sort or "profit") then return DIM_GOLD end   -- (the second column of a stat's tie-break, or of two columns ranked together)
     return GREY
 end
 
@@ -459,6 +581,26 @@ local function NeedText(ev, rank)
     if ev.needRank == -1 then return "never", RED end
     if ev.needRank == 0 then return "any", GREEN end
     return "R" .. ev.needRank, ev.needRank <= rank and GREEN or ORANGE
+end
+
+-- The profit and per hour cells of one basis (the compare columns); `noSell` is what a result that cannot be sold that way says.
+local function ProfitPair(ev, noSell)
+    if not ev then return { "-", GREY }, { "-", GREY } end
+    if ev.status == "ok" then
+        return { F.ProfitText(ev.profit), TEXT }, ev.perHour and { F.ProfitText(ev.perHour) .. " |cff8a8a8a/hr|r", TEXT } or { "-", GREY }
+    elseif ev.status == "noprice" then
+        return { "no price", ORANGE }, { "-", GREY }
+    elseif ev.status == "nosell" then
+        return { noSell, GREY }, { "-", GREY }
+    end
+    return { "...", GREY }, { "-", GREY }
+end
+
+-- A count a day for a column: 0.4, 12, 3.4k, 12.6k (the region's sold a day runs into the thousands for common items).
+local function SoldText(n)
+    if n < 10 then return string.format("%.1f", n) end
+    if n < 1000 then return string.format("%d", math.floor(n + 0.5)) end
+    return string.format("%.1fk", n / 1000)
 end
 
 -- Returns cells[key] = { text, color } for one row.
@@ -510,6 +652,14 @@ local function Cells(d, rank)
         cells.profit, cells.hour = { "...", GREY }, { "-", GREY }
         cells.margin, cells.rank = { "-", GREY }, { "-", GREY }
     end
+    if Comparing() then
+        cells.vprofit, cells.vhour = ProfitPair(d.evV, "can't sell")
+        cells.aprofit, cells.ahour = ProfitPair(d.evA, "no AH price")
+    end
+    if TsmColumns() then   -- (the TSM view)
+        cells.sold = d.sold and { SoldText(d.sold), TEXT } or { "-", GREY }
+        cells.rate = d.rate and { string.format("%d%%", math.floor(d.rate * 100 + 0.5)), TEXT } or { "-", GREY }
+    end
     return cells
 end
 
@@ -523,7 +673,7 @@ end
 -- width), the heading included.
 -- How many one craft makes, for the count column: a whole number as it is (2), a varying yield as its
 -- average (1.5). The standard text colour for every count. A craft that makes 10 or more (200 Thorium Shells) never shows more than one
--- digit: the cell says 1 and the amount follows the name as "x200" (the third value; human, 2026-12-02).
+-- digit: the cell says 1 and the amount follows the name as "x200" (the third value).
 local function CountCell(ev)
     local made = ev.yield or 1
     local text = (made == math.floor(made)) and string.format("%d", made) or string.format("%.1f", made)
@@ -560,10 +710,13 @@ local nameX = SIDE + 3 + ABTN + 4 + ICON + 3 + COUNT_MIN + 3   -- where the reci
 local function ActiveColumns()
     local list = {}
     for _, col in ipairs(COLS) do
-        if (not col.optional or (F.db and F.db.showAH == true and not state.de)) and (col.key ~= "rank" or state.proc) and (col.key ~= "odds" or state.de) and (col.key ~= "level" or state.de) and (col.key ~= "stat" or state.effect ~= nil) and (col.key ~= "tier" or (not state.de and F.db and F.db.showTierColumn ~= false)) and not (state.de and col.key == "hour") then list[#list + 1] = col end
+        if (not col.compare or Comparing()) and (not col.tsm or TsmColumns()) and not (col.solo and Comparing()) and (not col.optional or (F.db and F.db.showAH == true and not state.de)) and (col.key ~= "rank" or state.proc) and (col.key ~= "odds" or state.de) and (col.key ~= "level" or state.de) and (col.key ~= "stat" or state.effect ~= nil) and (col.key ~= "tier" or (not state.de and F.db and F.db.showTierColumn ~= false)) and not (state.de and col.key == "hour") then list[#list + 1] = col end
     end
     return list
 end
+
+-- The hover square of each profit column (a field of the row), placed with the column.
+U.HITS = { profit = "profitHit", hour = "hourHit", vprofit = "vprofitHit", vhour = "vhourHit", aprofit = "aprofitHit", ahour = "ahourHit" }
 
 -- Positions every heading, cell and the window width for the visible columns.
 local function Layout(widths)
@@ -634,14 +787,15 @@ local function Layout(widths)
                     row.tierHit:Hide()
                 end
             end
-            if col.key == "profit" then   -- the hover square over the Profit cell
-                row.profitHit:ClearAllPoints()
-                if active.profit then
-                    row.profitHit:SetPoint("LEFT", row, "LEFT", col.x - SIDE, 0)
-                    row.profitHit:SetSize(col.w, ROW_H)
-                    row.profitHit:Show()
+            local hit = U.HITS[col.key] and row[U.HITS[col.key]]   -- the hover squares over the Profit and Profit/hr cells, and over the compare columns'
+            if hit then
+                hit:ClearAllPoints()
+                if active[col.key] then
+                    hit:SetPoint("LEFT", row, "LEFT", col.x - SIDE, 0)
+                    hit:SetSize(col.w, ROW_H)
+                    hit:Show()
                 else
-                    row.profitHit:Hide()
+                    hit:Hide()
                 end
             end
         end
@@ -723,6 +877,7 @@ local function ShowLines(row, tip, refresh)
     local showing = refresh and F.Has(GameTooltip, "IsOwned") and F.Has(GameTooltip, "IsShown")
         and GameTooltip:IsOwned(row) and GameTooltip:IsShown()
     if showing and F.Has(GameTooltip, "NumLines") and UpdateInPlace(lines) then return end
+    if not F.TipsOn() then return end
     if not showing then GameTooltip:SetOwner(row, "ANCHOR_CURSOR_RIGHT") end
     GameTooltip:ClearLines()
     for _, line in ipairs(lines) do
@@ -764,7 +919,7 @@ local function MakeIconTip(row, itemOf, vendor)
     hit:SetScript("OnEnter", function(self)
         local id = itemOf(row)
         if not (F.Integer(id, 1, 2147483647) and type(GameTooltip) == "table") then return end
-        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        if not F.TipOwner(self, "ANCHOR_RIGHT") then return end
         if F.Has(GameTooltip, "SetItemByID") then GameTooltip:SetItemByID(id) else GameTooltip:SetHyperlink("item:" .. id) end
         if vendor then   -- (a material in the detail panel: the nearest vendor when one sells it, and what the clicks do)
             if not F.MatVendors.AddTip(GameTooltip, id) then GameTooltip:AddLine(" ") end
@@ -839,7 +994,8 @@ local function PaintFill(row)
     elseif row.data and state.expanded == row.data.id then
         Color(row.fill, {0.055, 0.05, 0.02, 0.95})
     else
-        Color(row.fill, row.alt and ROWALT or ROW)   -- every second row a little lighter
+        local background = F.Style.Background()
+        Color(row.fill, row.alt and background.rowAlt or background.row)   -- every second row a little lighter
     end
 end
 
@@ -862,7 +1018,7 @@ local function ShowGaugeTip(gauge)
     local info = gauge.info
     if not info or type(GameTooltip) ~= "table" then return end
     local St = F.Style
-    GameTooltip:SetOwner(gauge, "ANCHOR_RIGHT")
+    if not F.TipOwner(gauge, "ANCHOR_RIGHT") then return end
     GameTooltip:ClearLines()
     GameTooltip:AddLine(St.ItemLabel(info.id) .. (info.total and " whole craft" or " price gauge"), GOLD[1], GOLD[2], GOLD[3])
     local function Line(left, right) GameTooltip:AddDoubleLine(left, right, St.DIM[1], St.DIM[2], St.DIM[3], 1, 1, 1) end
@@ -900,7 +1056,7 @@ local function ShowLineTip(hit)
     local info = gauge and gauge.info
     if not info or type(GameTooltip) ~= "table" then return end
     local St = F.Style
-    GameTooltip:SetOwner(hit, "ANCHOR_RIGHT")
+    if not F.TipOwner(hit, "ANCHOR_RIGHT") then return end
     GameTooltip:ClearLines()
     local function Each(copper) return F.Money(math.floor(copper + 0.5)) .. (info.total and "" or St.Grey(" each")) end
     local function Sentence(text) GameTooltip:AddLine(text, St.DIM[1], St.DIM[2], St.DIM[3], true) end
@@ -1261,7 +1417,11 @@ local function NoteText(info)
     if not addon then
         notes[#notes + 1] = "No price addon: Auctionator or TradeSkillMaster."
     elseif addon == "tsm" then
-        notes[#notes + 1] = "Prices: TSM " .. F.Prices.TSMSource() .. (F.Prices.AuctionatorLoaded() and ", then Auctionator." or " (age not shown).")
+        local others = {}
+        for source in pairs(F.Prices.fallbacks or {}) do others[#others + 1] = source end
+        table.sort(others)
+        notes[#notes + 1] = "Prices: TSM " .. F.Prices.TSMSource() .. (#others > 0 and (", and " .. table.concat(others, ", ") .. " where it has none") or "")
+            .. (F.Prices.AuctionatorLoaded() and ", then Auctionator." or " (age not shown).")
     elseif info.oldest and info.oldest >= 1 then
         notes[#notes + 1] = string.format("Prices up to %d d old.", math.floor(info.oldest))
     end
@@ -1317,6 +1477,12 @@ function TIPS.showAH()
 end
 function TIPS.sellAH()
     return { "Sell at AH", { "Values by", "AH price" }, { "Minus", AHCut() .. " cut" }, { "Replaces", "vendor price" } }
+end
+function TIPS.hideDear()
+    return { "Hide same buffs", { "Hides", "a food over 10% dearer" }, { "Than", "one with the same buff" }, { "Buff", "same stat and amount" }, { "Price", "on the AH" } }
+end
+function TIPS.compare()
+    return { "Compare", { "Shows", "vendor and AH profit" }, { "Replaces", "the price columns" }, { "Margin", "follows Sell at AH" } }
 end
 function TIPS.sellDE()
     return { "Disenchant", { "Values by", "dust and essences" }, { "Minus", AHCut() .. " cut" }, { "Only", "uncommon+ gear" }, { "Needs", "Enchanting" } }
@@ -1458,6 +1624,9 @@ end
 function U.Refresh()
     if not frame or not frame:IsShown() then return end
     local db = F.db
+    Color(frame.bg, F.Style.Background().window)
+    Color(frame.tabStrip, F.Style.Background().tabBar)
+    if F.Settings and F.Settings.IsShown() then F.Settings.Refresh() end   -- (its TSM page is greyed out unless TSM is the price source)
     local visible = F.VisibleTabs()
     if not F.IsVisibleTab(visible, F.Tab()) then db.tab = visible[1] end   -- the saved tab is a profession this character lacks
     LayoutTabs(frame, frame.tabs, visible)
@@ -1506,6 +1675,10 @@ function U.Refresh()
     local effectKey = F.Effects.CanFilter(tab) and F.Effects.Valid(db.foodEffect) or nil   -- (only Cooking has the dropdown)
     state.effect = effectKey and F.Effects.HasStat(effectKey) and effectKey or nil   -- (a stat: the Stat column shows its number)
     local effectWaiting = 0
+    -- the settings window's TSM page: foods that sell less than this a day, or at a lower sale %, are left out (a food TSM has no figure for stays)
+    local tsmFilter = TsmView() and ((F.Number(db.tsmMinSold) and db.tsmMinSold > 0) or (F.Number(db.tsmMinRate) and db.tsmMinRate > 0))
+        and { sold = db.tsmMinSold or 0, rate = db.tsmMinRate or 0 } or nil
+    local dear = (db.hideDear == true and tab == "cooking" and not state.de and not reuse) and U.DearFoods(list) or nil   -- (the foods a cheaper one of the same buff makes pointless)
     local why = { loss = 0, ret = 0, profit = 0, odds = 0, old = 0 }   -- how many each Enchanting filter hid (an item can fail several)
     for _, row in ipairs(reuse and {} or list) do
         local keep
@@ -1534,7 +1707,14 @@ function U.Refresh()
             end
         else
             keep = not db.profitOnly or (row.ev.profit and row.ev.profit > 0)
+                or (row.evV and row.evV.profit and row.evV.profit > 0) or (row.evA and row.evA.profit and row.evA.profit > 0)   -- (Compare: profitable either way)
             if keep and db.hideTransmutes == true and F.Transmutes and F.Transmutes.Is(row) then keep = false end   -- the settings window's "Hide transmutes"
+            if keep and db.hideCampCrafts == true and F.Stations and F.Stations.IsCraft(row) then keep = false end   -- ... and "Hide camp crafts" (the stations' own recipes)
+            if keep and dear and dear[row] then keep = false end
+            if keep and tsmFilter then
+                if row.sold and row.sold < tsmFilter.sold then keep = false end
+                if row.rate and row.rate * 100 < tsmFilter.rate then keep = false end
+            end
             if keep and F.Stations and not F.Stations.Shown(row.id, db) then keep = false end   -- the settings window's "Show T1 / T2 / T3 recipes"
             if keep and effectKey then   -- Cooking's Effect dropdown: foods whose tooltip gives that buff (nil = the tooltip is not loaded yet: not shown until it is)
                 local has = F.Effects.Has(row.recipe and row.recipe.out, effectKey)
@@ -1605,6 +1785,8 @@ function U.Refresh()
     frame.showAH.mark:SetShown(db.showAH == true)
     frame.sellAH.mark:SetShown(db.sellAH == true)
     frame.sellDE.mark:SetShown(db.sellDE == true)
+    frame.compare.mark:SetShown(db.compare == true)
+    frame.hideDear.mark:SetShown(db.hideDear == true)
     frame.known.mark:SetShown(db.showUnlearned ~= true)
     frame.marginLabel:SetText(state.de and "Min return:" or "Min margin:")
     frame.qualityButton.label:SetText(QualityText(state.deQuality))
@@ -1728,7 +1910,7 @@ function U.RedoTips()
     for _, row in ipairs(rows) do
         local over = row.tipHover == true   -- (the pointer is on the item name or the Profit cell)
         if row:IsShown() and row.data then
-            if over then (row.tipKind == "profit" and ShowProfitTip or (row.tipKind == "tier" and U.ShowTierTip or ShowTip))(row, true) end
+            if over then (row.tipKind == "profit" and ShowProfitTip or (row.tipKind == "tier" and U.ShowTierTip or (row.tipKind == "hour" and U.ShowHourTip or ShowTip)))(row, true, row.tipBasis) end
         elseif row.tipHover and type(GameTooltip) == "table" and F.Has(GameTooltip, "IsOwned") and GameTooltip:IsOwned(row) then
             row.tipHover = false
             GameTooltip:Hide()
@@ -1806,14 +1988,14 @@ function ShowTip(row, refresh)
     ShowLines(row, tip, refresh)
 end
 
-function ShowProfitTip(row, refresh)
+function ShowProfitTip(row, refresh, basis)   -- basis: "vendor" or "ah" over a compare column, nil over the plain Profit cell
     local d = row.data
     if not d or type(GameTooltip) ~= "table" then return end
-    local ev = d.ev
+    local ev = (basis == "vendor" and d.evV) or (basis == "ah" and d.evA) or d.ev
     local St = F.Style
     local tip = NewTip()
-    RememberTip(row, ShowProfitTip)
-    tip:AddLine("Profit: " .. d.name, GOLD[1], GOLD[2], GOLD[3])
+    RememberTip(row, function(r, again) ShowProfitTip(r, again, basis) end)
+    tip:AddLine((basis == "vendor" and "Vendor profit: " or (basis == "ah" and "AH profit: " or "Profit: ")) .. d.name, GOLD[1], GOLD[2], GOLD[3])
     if d.de then   -- the Enchanting tab: what it costs, what it disenchants for, the profit and what it turns into
         F.Disenchant.ProfitLines(tip, d)
         ShowLines(row, tip, refresh)
@@ -1822,7 +2004,8 @@ function ShowProfitTip(row, refresh)
     if ev.status ~= "ok" then
         if ev.status == "noprice" then St.Note(tip, "A material has no price yet, so no profit is shown.")
         elseif ev.status == "nosell" then
-            tip:AddLine(SellDE() and "This cannot be disenchanted." or (SellAH() and "No AH price for this." or "This has no vendor sell price."), GREY[1], GREY[2], GREY[3], true)
+            tip:AddLine((basis == "ah" and "No AH price for this.") or (basis == "vendor" and "This has no vendor sell price.")
+                or (SellDE() and "This cannot be disenchanted." or (SellAH() and "No AH price for this." or "This has no vendor sell price.")), GREY[1], GREY[2], GREY[3], true)
         else
             tip:AddLine("Item data is still loading.", GREY[1], GREY[2], GREY[3])
         end
@@ -1840,6 +2023,23 @@ function ShowProfitTip(row, refresh)
     ShowLines(row, tip, refresh)
 end
 
+-- Over the Profit/hr cell: what the per-hour figure assumes: the profit of a craft, how many crafts fit in an hour at the time one takes
+-- ("~" while that time is only assumed: a recipe nobody has timed), and the result.
+function U.ShowHourTip(row, refresh, basis)
+    local d = row.data
+    if not d or d.de or type(GameTooltip) ~= "table" then return end
+    local ev = (basis == "vendor" and d.evV) or (basis == "ah" and d.evA) or d.ev
+    if not (ev and ev.status == "ok" and ev.perHour and ev.craftsPerHour and ev.seconds) then return end
+    local St = F.Style
+    local tip = NewTip()
+    RememberTip(row, function(r, again) U.ShowHourTip(r, again, basis) end)
+    tip:AddLine((basis == "vendor" and "Vendor /hr: " or (basis == "ah" and "AH /hr: " or "Profit/hr: ")) .. d.name, GOLD[1], GOLD[2], GOLD[3])
+    St.Line(tip, "Profit per craft", St.Signed(ev.profit))
+    St.Line(tip, "Crafts per hour", (ev.secondsFrom == "default" and "~" or "") .. math.floor(ev.craftsPerHour + 0.5) .. St.Grey(" (" .. string.format("%g", math.floor(ev.seconds * 100 + 0.5) / 100) .. " s each)"))
+    St.Line(tip, "Per hour", St.Signed(ev.perHour))
+    ShowLines(row, tip, refresh)
+end
+
 -- Over the Tier cell, in the look of the other row tooltips (dpp-style.md): the gold title and ONE grey-label line, the actual requirement.
 function U.ShowTierTip(row, refresh)
     local d = row.data
@@ -1853,10 +2053,25 @@ function U.ShowTierTip(row, refresh)
     ShowLines(row, tip, refresh)
 end
 
+-- What only TSM has, under the T/A button's hover (Auctionator has none of it): the region's sold a day and sale rate, its average price, and what the
+-- other characters hold or have posted. Nothing without TSM; a figure TSM has no data for is left out. The finished item's figures (an Enchanting row has none).
+local function TSMLines(data)
+    if not (F.Prices.TSMLoaded() and data and not data.de) then return end
+    local id = data.recipe and data.recipe.out or data.itemID
+    local extras = F.Prices.TSMExtras(id)
+    if not extras then return end
+    local S = F.Style
+    if extras.sold then S.Line(GameTooltip, "TSM sold a day", string.format("%.1f", extras.sold)) end
+    if extras.rate then S.Line(GameTooltip, "TSM sale rate", string.format("%.2f", extras.rate)) end
+    if extras.avg then S.Line(GameTooltip, "TSM region avg", F.Money(extras.avg)) end
+    if extras.alts then S.Line(GameTooltip, "TSM on alts", tostring(extras.alts)) end
+    if extras.posted then S.Line(GameTooltip, "TSM posted", tostring(extras.posted)) end
+end
+
 local function ShowShoppingTip(button)
     local row = button:GetParent()
     if type(GameTooltip) ~= "table" or not row.data then return end
-    GameTooltip:SetOwner(button, "ANCHOR_CURSOR_RIGHT")
+    if not F.TipOwner(button, "ANCHOR_CURSOR_RIGHT") then return end
     GameTooltip:ClearLines()
     local cannot = F.Prices.CannotShop()
     local tsmOpen = not row.data.de and F.Prices.Addon() == "tsm" and F.Prices.TSMAuctionVisible()
@@ -1864,6 +2079,7 @@ local function ShowShoppingTip(button)
         GameTooltip:AddLine("Search it in TSM", GOLD[1], GOLD[2], GOLD[3])
         GameTooltip:AddLine("One material at a time, on TSM's Browse tab", GREY[1], GREY[2], GREY[3])
         GameTooltip:AddLine("Click: Search the next material", 0.5, 0.8, 1)
+        TSMLines(row.data)
         GameTooltip:Show()
         return
     end
@@ -1871,6 +2087,7 @@ local function ShowShoppingTip(button)
         GameTooltip:AddLine("Shopping list", GOLD[1], GOLD[2], GOLD[3])
         GameTooltip:AddLine(cannot, GREY[1], GREY[2], GREY[3])
         GameTooltip:AddLine("Open TSM's auction window to search", 0.5, 0.8, 1)
+        TSMLines(row.data)
         GameTooltip:Show()
         return
     end
@@ -1895,6 +2112,7 @@ local function ShowShoppingTip(button)
     elseif ctx.why == "notok" then
         GameTooltip:AddLine("A material has no price: quantities only.", ORANGE[1], ORANGE[2], ORANGE[3], true)
     end
+    TSMLines(row.data)
     GameTooltip:Show()
 end
 
@@ -1926,6 +2144,19 @@ local function SortBy(key)
         else
             db.sort2 = key
             db.sort2Desc = not (key == "name" or key == "mats" or key == "rank" or key == "tier")
+        end
+        state.page = 1
+        U.Refresh()
+        return
+    end
+    local primary = SortKeyFor(db.sort or "profit")
+    if shift and primary ~= "stat" and primary ~= "name" and key ~= "name" and SortKeyFor(key) ~= primary then
+        -- no stat in charge: Shift-click a second heading ranks the two columns together (again: the second one the other way round)
+        if db.sort2 == key then
+            db.sort2Desc = not (db.sort2Desc ~= false)
+        else
+            db.sort2 = key
+            db.sort2Desc = not (key == "mats" or key == "rank" or key == "tier")
         end
         state.page = 1
         U.Refresh()
@@ -2014,7 +2245,7 @@ local function BuildDropdowns()
                     entry:SetScript("OnClick", function(self) popup:Hide(); Pick(self.value) end)
                     entry:SetScript("OnEnter", function(self)   -- what the entry's range disenchants into, when it has results to name
                         if type(GameTooltip) ~= "table" or not self.ids then return end
-                        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+                        if not F.TipOwner(self, "ANCHOR_RIGHT") then return end
                         GameTooltip:ClearLines()
                         for _, id in ipairs(self.ids) do GameTooltip:AddLine(F.Style.ItemLabel(id), 1, 1, 1) end
                         GameTooltip:Show()
@@ -2114,7 +2345,7 @@ function U.BarSpec(tab)
     end
     return {
         { cap = "View", left = { "profitOnly", "known", "effect" }, right = { "search" } },
-        { cap = "Value", left = { "ownedFree", "showAH", "sellAH", "sellDE" } },
+        { cap = "Value", left = { "ownedFree", "showAH", "sellAH", "sellDE", "hideDear", "compare" } },
         { cap = "Shopping", left = { "budget", "odds", "margin", "buy", "max" } },
     }
 end
@@ -2188,10 +2419,12 @@ local function BuildBar(p)
     CheckControl("ownedFree", frame.ownedFree, { slot = 1 })
     CheckControl("showAH", frame.showAH, { slot = 2 })
     CheckControl("sellAH", frame.sellAH, { slot = 3 })
+    CheckControl("compare", frame.compare, { slot = 5 })
+    CheckControl("hideDear", frame.hideDear, { slot = 4, show = function() return F.Tab() == "cooking" end })   -- (Disenchant's place: that box is for gear tabs)
     CheckControl("sellDE", frame.sellDE, { slot = 4, show = function()
         return (F.PROFESSIONS[F.Tab()] or {}).gear == true and F.ProfessionKnown("enchanting")   -- (only a character with Enchanting can disenchant, and only gear)
     end })
-    CheckControl("max", frame.maxCheck)
+    CheckControl("max", frame.maxCheck, { slot = 5 })   -- (the fifth place, as the Compare box above it: the two boxes share one left edge)
     MakeControl("search", { { w = frame.searchLabel, text = true }, { w = frame.searchBox, gap = 6 } }, { side = "right" })
     MakeControl("budget", Field(p.budgetLabel, frame.budgetBox, { w = p.coin }))
     MakeControl("odds", Field(p.oddsLabel, frame.oddsBox, { w = p.oddsPercent, text = true }))
@@ -2276,7 +2509,7 @@ local function Build()
     frame:EnableMouse(true)
     frame:EnableMouseWheel(true)
     frame:Hide()
-    Box(frame, {0, 0, 0, 0.92}, {0.20, 0.20, 0.20})
+    frame.bg = Box(frame, F.Style.Background().window, {0.20, 0.20, 0.20})   -- (recoloured by U.Refresh: TSM's background in the TSM view)
     if type(UISpecialFrames) == "table" then UISpecialFrames[#UISpecialFrames + 1] = "DeffarProfessionProfitFrame" end
 
     frame.measure = Text(frame, nil, TEXT)   -- never shown: only used to measure text widths
@@ -2309,6 +2542,8 @@ local function Build()
     title:SetPoint("TOPLEFT", 36, -10)
     title:SetText("Profession Profit")
     local close = MakeButton(frame, "X", 22, 18)
+    U.CloseStyle(close)
+    frame.close = close
     close:SetPoint("TOPRIGHT", -8, -6)
     close:SetScript("OnClick", function() frame:Hide() end)
     -- the gear left of the X (Settings\Settings.lua), then the golden "?" left of the gear (RankUp.lua; both come through U.W because Build is at Lua's limit of upvalues)
@@ -2337,6 +2572,12 @@ local function Build()
     -- the same profit from DISENCHANTING the result instead (Tailoring crafts: cloth gear): only when the character has Enchanting
     frame.sellDE = MakeCheck(frame, "Disenchant", U.TIPS.sellDE,
         SIDE + 6 + 496, -CHECK_Y, function() Toggle("sellDE") end)
+    -- Cooking: hides a food much dearer than another with the same buff (the fourth place of the Value row, where the gear tabs have Disenchant)
+    frame.hideDear = MakeCheck(frame, "Hide same buffs", U.TIPS.hideDear,
+        SIDE + 6 + 496, -CHECK_Y, function() Toggle("hideDear") end)
+    -- the vendor profit and the AH profit side by side (the fifth place of the Value row)
+    frame.compare = MakeCheck(frame, "Compare", U.TIPS.compare,
+        SIDE + 6 + 620, -CHECK_Y, function() Toggle("compare") end)
     -- on the Budget row, at the right: unticked, the profession's recipes the character has not learned are listed too (Catalog.lua)
     frame.known = MakeCheck(frame, "Known recipes", U.TIPS.known,
         0, 0, function() Toggle("showUnlearned") end)
@@ -2561,7 +2802,7 @@ local function Build()
         row.fill = row:CreateTexture(nil, "BACKGROUND")
         row.fill:SetAllPoints()
         row.alt = index % 2 == 0
-        Color(row.fill, row.alt and ROWALT or ROW)
+        Color(row.fill, row.alt and F.Style.Background().rowAlt or F.Style.Background().row)
 
         -- [A]: Auctionator shopping list for this recipe's materials
         row.abtn = MakeButton(row, "A", ABTN, ROW_H - 6)
@@ -2616,7 +2857,7 @@ local function Build()
         for _, col in ipairs(COLS) do row.cell[col.key] = Text(row, nil, TEXT, "RIGHT") end
 
         -- the row's tooltips: over the item name, and over the Profit cell (placed with the columns, Layout)
-        local function MakeHit(kind, show)
+        local function MakeHit(kind, show, basis)
             local hit = CreateFrame("Frame", nil, row)
             hit:SetSize(NAME_MIN, ROW_H)
             hit:EnableMouse(true)
@@ -2625,7 +2866,7 @@ local function Build()
             -- straight out of the row gives it no OnLeave, which left rows stuck with the hover colour)
             hit:SetScript("OnEnter", function()
                 row.hover = true; PaintFill(row)
-                row.tipHover, row.tipKind, row.tipRegion = true, kind, hit; show(row)
+                row.tipHover, row.tipKind, row.tipRegion, row.tipBasis = true, kind, hit, basis; show(row)
             end)
             hit:SetScript("OnLeave", function()
                 row.tipHover = false
@@ -2637,6 +2878,12 @@ local function Build()
         row.nameHit = MakeHit("item", function(r) ShowTip(r) end)
         row.profitHit = MakeHit("profit", function(r) ShowProfitTip(r) end)
         row.tierHit = MakeHit("tier", function(r) U.ShowTierTip(r) end)
+        row.hourHit = MakeHit("hour", function(r) U.ShowHourTip(r) end)
+        -- the compare columns' squares: the same two tooltips for the vendor's profit and the auction house's
+        row.vprofitHit = MakeHit("profit", function(r) ShowProfitTip(r, nil, "vendor") end, "vendor")
+        row.vhourHit = MakeHit("hour", function(r) U.ShowHourTip(r, nil, "vendor") end, "vendor")
+        row.aprofitHit = MakeHit("profit", function(r) ShowProfitTip(r, nil, "ah") end, "ah")
+        row.ahourHit = MakeHit("hour", function(r) U.ShowHourTip(r, nil, "ah") end, "ah")
 
         -- click: open the Cooking window and select this recipe; shift-click: open or close the
         -- detail panel under it
@@ -2713,7 +2960,7 @@ local function Build()
     detail.roomHit:SetScript("OnEnter", function(self)
         if type(GameTooltip) ~= "table" then return end
         local St = F.Style
-        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        if not F.TipOwner(self, "ANCHOR_RIGHT") then return end
         GameTooltip:ClearLines()
         GameTooltip:AddLine("Room", GOLD[1], GOLD[2], GOLD[3])
         GameTooltip:AddLine("How much the price could rise from today's before this material makes the craft stop paying (the break-even price), as a share of today's price. +73% means it could cost 73% more. Coloured like the bar: green plenty, orange tight, red barely.",
@@ -2881,7 +3128,7 @@ local function Build()
 end
 
 -- The flat widgets and colours, shared with the luck window (LuckUI.lua) instead of copied there.
-U.W = { AddClear = U.AddClear, ClearShown = U.ClearShown, ShowTip = ShowControlTip, SetReady = SetReady, ABTN = ABTN, MakeCheck = MakeCheck, KeepRowTipOff = KeepRowTipOff, MakeNativeButton = MakeNativeButton, MakeIconTip = MakeIconTip, MakeTab = MakeTab, MakeTabStrip = MakeTabStrip, LayoutTabs = LayoutTabs, PaintTab = PaintTab, TAB_SHIFT = TAB_SHIFT, RememberTip = RememberTip, NewTip = NewTip, ShowLines = ShowLines, PlaceTopLeft = PlaceTopLeft, Box = Box, Text = Text, SetText = SetText, MakeButton = MakeButton, PaintButton = PaintButton, Color = Color,
+U.W = { CloseStyle = U.CloseStyle, AddClear = U.AddClear, ClearShown = U.ClearShown, ShowTip = ShowControlTip, SetReady = SetReady, ABTN = ABTN, MakeCheck = MakeCheck, KeepRowTipOff = KeepRowTipOff, MakeNativeButton = MakeNativeButton, MakeIconTip = MakeIconTip, MakeTab = MakeTab, MakeTabStrip = MakeTabStrip, LayoutTabs = LayoutTabs, PaintTab = PaintTab, TAB_SHIFT = TAB_SHIFT, RememberTip = RememberTip, NewTip = NewTip, ShowLines = ShowLines, PlaceTopLeft = PlaceTopLeft, Box = Box, Text = Text, SetText = SetText, MakeButton = MakeButton, PaintButton = PaintButton, Color = Color,
     GOLD = GOLD, TEXT = TEXT, GREY = GREY, GREEN = GREEN, RED = RED, ORANGE = ORANGE, DIVIDER = DIVIDER,
     QUALITY = QUALITY, UNKNOWN_ICON = UNKNOWN_ICON }
 

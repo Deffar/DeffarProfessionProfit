@@ -275,6 +275,28 @@ local function ShowTip(row, refresh)
     W.ShowLines(row, tip, refresh)
 end
 
+-- Over the Per hr cell: what the per-hour figure assumes: the profit of the crafts counted, how many crafts fit in an hour at the time
+-- they took, and the result. The vendor view's crafts, or the AH view's for an item sold at the AH.
+local function ShowHourTip(row, refresh)
+    local item = row.item
+    if not item or type(GameTooltip) ~= "table" then return end
+    local profit, crafts, secs
+    if item.ah and item.ahView and item.ahView.priced ~= false then
+        local view = item.ahView
+        profit, crafts, secs = view.g - view.s, view.k, view.secs
+    elseif not item.ah and (item.prof or "cooking") ~= "auction" and item.k and item.k > 0 then
+        profit, crafts, secs = item.g - item.s, item.k, item.secs
+    end
+    if not (profit and crafts and secs and crafts > 0 and secs > 0) then return end
+    local tip = W.NewTip()
+    W.RememberTip(row, ShowHourTip)
+    tip:AddLine("Per hour: " .. item.name, W.GOLD[1], W.GOLD[2], W.GOLD[3])
+    Line(tip, "Profit", Signed(profit))
+    Line(tip, "Crafts per hour", math.floor(3600 * crafts / secs + 0.5) .. Grey(" (" .. string.format("%g", math.floor(secs / crafts * 100 + 0.5) / 100) .. " s each)"))
+    Line(tip, "Per hour", Signed(profit * 3600 / secs))
+    W.ShowLines(row, tip, refresh)
+end
+
 -- Over the Profit cell: the profit worked out, with the figures behind it.
 local function ShowProfitTip(row, refresh)
     local item = row.item
@@ -389,7 +411,10 @@ end
 local function PaintFill(row)
     if row.hover then W.Color(row.fill, { 0.075, 0.065, 0.025, 0.95 })
     elseif row.last then W.Color(row.fill, { 0.055, 0.05, 0.02, 0.95 })
-    else W.Color(row.fill, row.alt and { 0.065, 0.065, 0.073, 1 } or { 0.035, 0.035, 0.04, 0.9 }) end   -- every second row lighter (as in Forever Delete Junk)
+    else
+        local background = F.Style.Background()   -- (DPP's black or, in the TSM view, TSM's teal-black)
+        W.Color(row.fill, row.alt and background.rowAlt or background.row)   -- every second row lighter (as in Forever Delete Junk)
+    end
 end
 
 ---------------------------------------------------------------------------
@@ -487,6 +512,37 @@ local function Measure(text)
     return F.Number(width) and math.ceil(width) or 0
 end
 
+-- The widest digit of the window's font (the digits are not all as wide: a 77g77s is wider than a 11g11s). Ten of one digit are measured, as one alone is
+-- rounded up to a whole pixel; read once.
+local widestDigit
+local function WidestDigit()
+    if widestDigit then return widestDigit end
+    local best, bestWidth = "9", -1
+    for digit = 0, 9 do
+        local width = Measure(string.rep(tostring(digit), 10))
+        if width > bestWidth then best, bestWidth = tostring(digit), width end
+    end
+    widestDigit = best
+    return best
+end
+
+-- The least width of a number column: as wide as its largest usual text, so the columns do not move while the numbers change (changing
+-- 11g11s to 77g77s used to move every column). 999g99s of the widest digit for the money (gold is the widest part: the copper is left out once there is
+-- gold), with the sign and /hr where the cell has them; 4 digits for a count; 100.0% for a share. A text wider than that (4-digit gold, a 5-digit count)
+-- widens its column only, as before. A column with no rule here is as wide as its heading and its cells.
+local function MinWidth(key, def)
+    local d = WidestDigit()
+    local money = string.rep(d, 3) .. "g" .. string.rep(d, 2) .. "s"
+    local function Signed(text) return math.max(Measure("+" .. text), Measure("-" .. text)) end
+    if key == "spent" or key == "gained" then return Measure(money) end
+    if key == "profit" then return Signed(money) end
+    if key == "hour" then return Signed(money .. " /hr") end
+    if key == "avg" then return def.sales and Signed(money) or Measure(money) end   -- (the sales tab's profit each has a sign, the Enchanting tab's gain each has none)
+    if key == "c" or key == "x" or key == "exp" then return Measure(string.rep(d, 4)) end
+    if key == "real" then return Measure(string.rep(d, 3) .. "." .. d .. "%") end
+    return 0
+end
+
 -- Sizes the window and places the columns for a tab and its data, by the rule both windows share (Style.Columns): the number columns are as wide as their widest text over every row (not just the page, so paging never moves them),
 -- the heading included, and sit at the right edge; the name column takes the spare width. The window is at least Style.BASE_WIDTH and
 -- as wide as the main window when that is wider. Only re-placed when something changed (a re-anchored frame under the pointer
@@ -498,7 +554,7 @@ local function ApplyLayout(prof, data)
     local lead = def.sales and (CHECK_W + BTN_W + 2) or (def.store ~= nil and CHECK_W or 0)
     local keys = TabKeys(prof)
     local widths = {}
-    for _, key in ipairs(keys) do widths[key] = Measure(HeadText(key)) end
+    for _, key in ipairs(keys) do widths[key] = math.max(Measure(HeadText(key)), MinWidth(key, def)) end
     local nameMin = Measure(HeadText("item"))
     local function Take(r)
         local cells = Cells(r)
@@ -545,6 +601,16 @@ local function ApplyLayout(prof, data)
                 cell:Show()
             else
                 cell:Hide()
+            end
+            if col.key == "hour" and row.hourHit then   -- the hover square over the Per hr cell
+                row.hourHit:ClearAllPoints()
+                if at then
+                    row.hourHit:SetPoint("LEFT", row, "LEFT", at.x - SIDE, 0)
+                    row.hourHit:SetSize(at.w, ROW_H)
+                    row.hourHit:Show()
+                else
+                    row.hourHit:Hide()
+                end
             end
             if col.key == "profit" and row.profitHit then   -- the hover square over the Profit cell
                 row.profitHit:ClearAllPoints()
@@ -680,7 +746,7 @@ local function RedoTips()
     for _, row in ipairs(rows) do
         local over = row.tipHover == true   -- (the pointer is on the item column or the Profit cell)
         if row:IsShown() and row.item then
-            if over then (row.tipKind == "profit" and ShowProfitTip or ShowTip)(row, true) end
+            if over then (row.tipKind == "profit" and ShowProfitTip or (row.tipKind == "hour" and ShowHourTip or ShowTip))(row, true) end
         elseif row.tipHover and type(GameTooltip) == "table" and F.Has(GameTooltip, "IsOwned") and GameTooltip:IsOwned(row) then
             row.tipHover = false
             GameTooltip:Hide()
@@ -690,6 +756,8 @@ end
 
 function U.Refresh()
     if not frame or not frame:IsShown() then return end
+    W.Color(frame.bg, F.Style.Background().window)
+    W.Color(frame.tabStrip, F.Style.Background().tabBar)
     local visible = F.VisibleTabs(HasLuck, F.LUCK_TABS)
     if not F.IsVisibleTab(visible, ProfKey()) then F.db.luckTab = visible[1] end
     W.LayoutTabs(frame, frame.tabs, visible)
@@ -1036,6 +1104,20 @@ local function BuildRow(parent, button)
             if not (type(row.IsMouseOver) == "function" and row:IsMouseOver()) then row.hover = false; PaintFill(row) end
         end)
         row.profitHit = profitHit
+        local hourHit = CreateFrame("Frame", nil, row)   -- the same over the Per hr cell: what the figure assumes
+        hourHit:SetSize(70, ROW_H)
+        hourHit:EnableMouse(true)
+        if F.Has(hourHit, "SetPropagateMouseClicks") then hourHit:SetPropagateMouseClicks(true) end
+        hourHit:SetScript("OnEnter", function()
+            row.hover = true; PaintFill(row)
+            row.tipHover, row.tipKind, row.tipRegion = true, "hour", hourHit; ShowHourTip(row)
+        end)
+        hourHit:SetScript("OnLeave", function()
+            row.tipHover = false
+            if type(GameTooltip) == "table" then GameTooltip:Hide() end
+            if not (type(row.IsMouseOver) == "function" and row:IsMouseOver()) then row.hover = false; PaintFill(row) end
+        end)
+        row.hourHit = hourHit
     end
     row.cell = {}
     for _, col in ipairs(COLS) do
@@ -1074,7 +1156,7 @@ local function Build()
     frame:SetMovable(true)
     frame:EnableMouse(true)
     frame:Hide()
-    W.Box(frame, { 0, 0, 0, 0.92 }, { 0.20, 0.20, 0.20 })
+    frame.bg = W.Box(frame, F.Style.Background().window, { 0.20, 0.20, 0.20 })
     if type(UISpecialFrames) == "table" then UISpecialFrames[#UISpecialFrames + 1] = "DeffarProfessionProfitLuckFrame" end
 
     local handle = CreateFrame("Frame", nil, frame)
@@ -1123,6 +1205,8 @@ local function Build()
     title:SetPoint("TOPLEFT", 36, -10)
     title:SetText("Cook Luck")
     local close = W.MakeButton(frame, "X", 22, 18)
+    W.CloseStyle(close)
+    frame.close = close
     close:SetPoint("TOPRIGHT", -8, -6)
     close:SetScript("OnClick", function() frame:Hide() end)
     frame.tabs = W.MakeTabStrip(frame, function(key) U.SelectTab(key) end, F.LUCK_TABS)
@@ -1196,7 +1280,7 @@ local function Build()
     frame.oldData:SetSize(82, 18)
     frame.oldData:ClearAllPoints()
     frame.oldData:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -40, -8)
-    -- above the title bar's drag handle, which covers this strip (a click on a box under it did nothing: human report 2026-12-04)
+    -- above the title bar's drag handle, which covers this strip (a click on a box under it did nothing: observed 2026-12-04)
     frame.handle = handle
     frame.ownMats:SetFrameLevel(handle:GetFrameLevel() + 5)
     frame.oldData:SetFrameLevel(handle:GetFrameLevel() + 5)

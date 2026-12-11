@@ -116,6 +116,7 @@ local function Initialize()
         if type(saved.printCraftTime) ~= "boolean" then saved.printCraftTime = true end   -- the "Craft time: ..." chat line after a Create All batch (the settings window's Messages)
         if type(saved.vendorBuy) ~= "table" then saved.vendorBuy = {} end
         if type(saved.recipeSeen) ~= "table" then saved.recipeSeen = {} end   -- each recipe as last read from the game: a hotfix to one is reported (Data.lua F.RecipeChanges)
+        if type(saved.catalogLive) ~= "table" then saved.catalogLive = {} end   -- [profession][recipeID] = { qMin, qMax, r }: an unlearned recipe's materials as the game gives them now, where they differ from Catalog.lua (Data.lua ReadCatalogLive)
         if type(saved.chars) ~= "table" then saved.chars = {} end
         if type(saved.luck) ~= "table" then saved.luck = {} end
         if type(saved.bought) ~= "table" then saved.bought = {} end
@@ -436,6 +437,12 @@ local function Status()
             .. " removed, " .. scan.pending .. " waiting for item data; "
             .. (scan.lineCheck and (scan.rejected .. " of another profession left out" .. (scan.lineReliable == false and " (the lines disagree with the window on most recipes, so none was left out)" or ""))
                 or "the game gives no skill line per recipe, so none was checked") .. ".")
+        if scan.live then
+            local shown = {}
+            for index = 1, math.min(#scan.liveLines, 8) do shown[index] = scan.liveLines[index] end
+            F.Print("Unlearned recipes read from the game: " .. scan.live .. ", " .. scan.liveChanged .. " differ from the built-in list"
+                .. (scan.liveChanged > 0 and (": " .. table.concat(shown, "; ") .. (#scan.liveLines > 8 and (" (+" .. (#scan.liveLines - 8) .. " more)") or "")) or "") .. ".")
+        end
         if scan.lines and next(scan.lines) then
             local parts = {}
             for key, entry in pairs(scan.lines) do parts[#parts + 1] = key .. " x" .. entry.count .. " (" .. entry.sample .. ")" end

@@ -354,6 +354,17 @@ function V.Plan(ahMode, selectedOnly, prefer)
     local unsized = {}   -- recipes that use something sold here but whose materials are all vendor items
     local unheld = 0     -- recipes that use something sold here with none of their materials in the bags (not listed)
     local craftCtx = F.CraftContext()
+    -- Only a recipe that uses something this vendor sells takes part in the contest for the held materials: one that needs nothing from here can neither
+    -- take a material from, nor beat, a recipe this vendor can supply (a Sungrass elixir that uses nothing sold here would otherwise leave a Sungrass tea
+    -- with nothing to buy and no word why).
+    local function UsesHere(recipe)
+        local flat, via = F.Flatten(recipe, craftCtx)
+        for _, reagent in ipairs(#via > 0 and flat or recipe.r) do
+            for _, id in ipairs(reagent.ids or {}) do if offers[id] then return true end end
+        end
+        return false
+    end
+    local left = {}   -- the recipes that use this vendor but gave way to a better one: { recipe = name }
     -- A chosen recipe (the chooser, V.Conflict) takes its held material to itself: every other recipe limited by the same material leaves the plan, the
     -- recipes limited by other materials are planned as usual.
     local chosen = prefer and F.FindRecipe(prefer) or nil
@@ -387,7 +398,7 @@ function V.Plan(ahMode, selectedOnly, prefer)
                 local each = F.Number(row.item and row.item.sell) and row.item.sell or 0   -- (a result no vendor buys earns 0)
                 profit = each * yield + each * chance - ev.cost
             end
-            if not row.unknown and type(recipe) == "table" and type(recipe.r) == "table" and F.Number(profit) then
+            if not row.unknown and type(recipe) == "table" and type(recipe.r) == "table" and F.Number(profit) and UsesHere(recipe) then
                 local flat, via = F.Flatten(recipe, craftCtx)
                 local crafts, limiting
                 for _, reagent in ipairs(#via > 0 and flat or recipe.r) do
@@ -424,7 +435,7 @@ function V.Plan(ahMode, selectedOnly, prefer)
     local order, priority = {}, {}
     local groupOf = {}   -- recipe id -> the material that limits it from the bags as they are (its group)
     for recipeID, recipe in pairs(pool) do
-        if type(recipe) == "table" and type(recipe.r) == "table" then
+        if type(recipe) == "table" and type(recipe.r) == "table" and UsesHere(recipe) then
             local flatNow, viaNow = F.Flatten(recipe, craftCtx)
             local free
             for _, reagent in ipairs(#viaNow > 0 and flatNow or recipe.r) do
@@ -465,6 +476,7 @@ function V.Plan(ahMode, selectedOnly, prefer)
     end
     for _, recipeID in ipairs(order) do
         local recipe = pool[recipeID]
+        if beaten[recipeID] and type(recipe) == "table" and (not selected or recipeID == selected) then left[#left + 1] = { recipe = recipe.name } end
         if type(recipe) == "table" and type(recipe.r) == "table" and (not selected or recipeID == selected) and not beaten[recipeID] then
             -- what must really be bought: a material the player makes cheaper than buying it is replaced by its own materials
             local flat, via = F.Flatten(recipe, craftCtx)
@@ -486,6 +498,7 @@ function V.Plan(ahMode, selectedOnly, prefer)
             for _, reagent in ipairs(reagents) do
                 for _, id in ipairs(reagent.ids or {}) do if offers[id] then usesHere = true end end
             end
+            if usesHere and taken then left[#left + 1] = { recipe = recipe.name } end
             if usesHere and not taken then
                 if crafts == 0 and limiting then
                     -- only a recipe the bags hold part of is named as missing a material (leather in the bank or the mail is not in
@@ -524,7 +537,7 @@ function V.Plan(ahMode, selectedOnly, prefer)
     table.sort(covered, function(a, b) return a.recipe < b.recipe end)
     table.sort(unsized, function(a, b) return a.recipe < b.recipe end)
     local plan = { rows = {}, cost = 0, selected = selected and pool[selected].name or nil, reserve = BagReserve(),
-        blocked = blocked, covered = covered, unsized = unsized, unheld = unheld, groups = {}, ah = best, ahNone = ahMode and not best or nil, needSelection = needSelection or nil }
+        blocked = blocked, covered = covered, unsized = unsized, unheld = unheld, left = left, groups = {}, ah = best, ahNone = ahMode and not best or nil, needSelection = needSelection or nil }
     local slotsLeft = FreeSlots()          -- shared by every row: each new stack takes one
     if not slotsLeft then plan.bagUnknown = true end
     local ids = {}
@@ -723,6 +736,9 @@ function V.WhyEmpty(plan)
     end
     for _, u in ipairs(plan.unsized or {}) do
         parts[#parts + 1] = string.format("%s has only vendor materials, so there is no held material to size the purchase by", u.recipe)
+    end
+    for _, l in ipairs(plan.left or {}) do
+        parts[#parts + 1] = string.format("%s: a recipe that earns more takes the materials you hold for it", l.recipe)
     end
     if #parts == 0 then return nil end
     local shown = {}

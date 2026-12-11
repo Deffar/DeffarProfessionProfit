@@ -11,6 +11,21 @@ F.WhatsNew = N
 -- Removed groups; inside a group the lines are grouped by their category in a fixed order (N.CATEGORY_ORDER: General, Auctionator, TSM, Options, Misc; a category not
 -- in it comes after, in the order it first appears; "General" when a line names none), a few words a line, plain words, only what a player sees (plans/release-process.md). A group with no lines is not shown.
 N.NOTES = {
+    { version = "0.52.0",
+        { name = "New",
+            { "Recipe hotfixes", "unlearned recipes follow the game's new costs", "General" },
+        },
+        { name = "Changed",
+            { "Alchemy", "26 recipes changed, most cost less", "General" },
+            { "Tailoring", "101 recipes changed, most cost less", "General" },
+            { "Engineering", "7 recipes changed", "General" },
+            { "Cooking", "2 recipes changed", "General" },
+            { "Leatherworking", "2 recipes changed", "General" },
+            { "Tier sort", "Shift-click a second heading to sort inside each tier", "General" },
+            { "Vendor +", "no more false nothing to buy", "General" },
+        },
+        { name = "Removed" },
+    },
     { version = "0.51.0",
         { name = "New",
             { "Compare", "vendor and AH profit side by side", "General" },

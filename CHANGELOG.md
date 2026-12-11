@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.52.0
+
+### Additions
+- **Recipe hotfixes:** a recipe you have not learned is now priced with the materials the game gives it today, read when you open its profession window, so a hotfix that made recipes cheaper shows in the "Known recipes" unticked list too. `/dpp status` says how many were read and which differ.
+
+### Changes
+- **Recipe costs:** the built-in recipe list follows the game again. Alchemy: the 26 recipes of the 2026-12-11 hotfix (the big flasks need about a third less, most elixirs one herb less, and five use a Crystal Vial instead of an Imbued Vial). Also read from the game and updated: Tailoring 101 recipes (most of the Mageweave and Runecloth items, dyes and gems cost less), Engineering 7, Cooking 2 (Skywall Souffle, Pincer Bites) and Leatherworking 2. The SAF-T Copper Bomb and SAF-T Tabs list Linen Cloth, not a Linen Cloak.
+- **Sorting by Tier:** the first click puts tier 3 first, and Shift-clicking a second heading sorts the recipes inside each tier.
+
+### Fixed
+- **Vendor "+":** a recipe that uses nothing the vendor sells no longer takes the materials you hold from one that does (Sunny Tea with Sungrass held said "nothing to buy"), and the message names a recipe that gave way to a better one.
+
 ## 0.51.0
 
 ### Additions

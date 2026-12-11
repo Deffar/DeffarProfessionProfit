@@ -522,12 +522,14 @@ local function Arrange(list)
     if key == "tier" and db.showTierColumn == false then key = "profit" end   -- (the column is hidden in the settings)
            -- and nothing is crafted on the Enchanting tab
     -- With a stat chosen and the list sorted by it, a Shift-click on another heading sorts the foods that tie on the stat (db.sort2)
-    local key2 = (key == "stat" and state.effect and db.sort2 and db.sort2 ~= "stat") and db.sort2 or nil
+    -- (the Tier column groups the same way: it has three values, so the second heading orders the recipes inside each tier instead of blending with it)
+    local key2 = ((key == "stat" and state.effect) or key == "tier") and db.sort2 and db.sort2 ~= key and db.sort2 or nil
     if key2 then key2 = SortKeyFor(key2) end
     if key2 == "rank" and not state.proc then key2 = nil end
+    if key2 == "name" or key2 == key or (key2 == "stat" and not state.effect) or (key2 == "tier" and db.showTierColumn == false) then key2 = nil end
     local desc2 = db.sort2Desc ~= false
-    -- no stat in charge: a second heading chosen with Shift ranks together with the first (RankTogether)
-    local second = (key ~= "stat" and db.sort2) and SortKeyFor(db.sort2) or nil
+    -- no stat or tier in charge: a second heading chosen with Shift ranks together with the first (RankTogether)
+    local second = (key ~= "stat" and key ~= "tier" and db.sort2) and SortKeyFor(db.sort2) or nil
     if second == key or second == "name" or key == "name" or (second == "rank" and not state.proc) or ((second == "odds" or second == "level") and not state.de)
         or (second == "stat" and not state.effect) or ((second == "hour" or second == "tier") and state.de) or (second == "tier" and db.showTierColumn == false) then second = nil end
     if second then RankTogether(list, key, desc, second, desc2); return end
@@ -2143,7 +2145,7 @@ local function SortBy(key)
             db.sort2Desc = not (db.sort2Desc ~= false)
         else
             db.sort2 = key
-            db.sort2Desc = not (key == "name" or key == "mats" or key == "rank" or key == "tier")
+            db.sort2Desc = not (key == "name" or key == "mats" or key == "rank")
         end
         state.page = 1
         U.Refresh()
@@ -2156,7 +2158,7 @@ local function SortBy(key)
             db.sort2Desc = not (db.sort2Desc ~= false)
         else
             db.sort2 = key
-            db.sort2Desc = not (key == "mats" or key == "rank" or key == "tier")
+            db.sort2Desc = not (key == "mats" or key == "rank")
         end
         state.page = 1
         U.Refresh()
@@ -2167,7 +2169,7 @@ local function SortBy(key)
         db.sortDesc = not (db.sortDesc ~= false)
     else
         db.sort = key
-        db.sortDesc = not (key == "name" or key == "mats" or key == "rank" or key == "tier")
+        db.sortDesc = not (key == "name" or key == "mats" or key == "rank")   -- (Tier: the highest tier first)
     end
     state.page = 1
     U.Refresh()

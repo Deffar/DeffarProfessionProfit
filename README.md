@@ -13,6 +13,7 @@ A World of Warcraft: Forever addon.
 - **Create All + button:** on your profession window, starts Create All on the most profitable craft you can make from your bags. When recipes share a material it lets you pick one.
 - **Settings and camp tiers:** the gear button opens the settings (Recipes, Auction house, Display and TSM). A Tier column shows the camp station each recipe needs, and switches hide the tiers you cannot use yet.
 - **Compare and the TSM view:** tick Compare to see the vendor profit and the AH profit side by side; with TSM as the price source the list also shows Sold/day and Sale %, and Shift-click a second heading ranks two columns together.
+- **Recipe hotfixes:** an unlearned recipe is priced with the materials the game gives it now, so the "Known recipes" unticked list follows a hotfix.
 - **What's new:** a short list of the changes shown once after each update (`/dpp new` shows it any time).
 - **Nearest vendor:** hover a material to see the closest vendor that sells it; Ctrl-click pins it on the map.
 - **Known recipes:** untick the box on a profession tab to see every obtainable recipe you have not learned, with where it comes from and its zone, blueprints included. Ctrl-click one to pin the vendor, the quest giver, the creature it drops from or the nearest trainer on the map.

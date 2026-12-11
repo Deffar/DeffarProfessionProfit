@@ -2,7 +2,7 @@
 -- caches, the Master Chef rank read, and the list of rows the window shows. No frames (UI.lua) and
 -- no event registration (Core.lua). The arithmetic is in Calc.lua.
 local addonName, F = ...
-F.VERSION = "0.51.0"
+F.VERSION = "0.52.0"
 F.CALLER = addonName   -- Auctionator wants the calling addon's name as its first argument
 F.eventIssues = {}
 
@@ -780,6 +780,31 @@ function F.RecipeLinesReport(prof)
     return lines
 end
 
+-- A recipe the window lists that the character has NOT learned: its materials and quantities as the game gives them now, kept in
+-- db.catalogLive[prof][id] when they differ from the built-in list (Catalog.lua, read from Wowhead), so a hotfix to a recipe nobody here has
+-- learned is priced too. Only the materials and the quantity made are taken; the rest of the entry stays the catalog's. A recipe the game
+-- gives as the catalog does has no override (an old one is taken out). Counted in result.live / result.liveChanged for /dpp status.
+local function ReadCatalogLive(api, id, prof, result)
+    local entry = F.CATALOG and F.CATALOG[prof] and F.CATALOG[prof][id]
+    local live = F.db and F.db.catalogLive
+    if not (F.Table(entry) and F.Table(live)) then return end
+    local schematic = api.GetRecipeSchematic(id, false)
+    local reagents = F.Table(schematic) and ReadReagents(schematic) or nil
+    if not reagents then return end
+    local qMin = F.Integer(schematic.quantityMin, 1, 100000) and schematic.quantityMin or 1
+    local qMax = F.Integer(schematic.quantityMax, qMin, 100000) and schematic.quantityMax or qMin
+    result.live = result.live + 1
+    local lines = F.RecipeChanges(entry, { out = entry.out, qMin = qMin, qMax = qMax, r = reagents })
+    if #lines == 0 then
+        if F.Table(live[prof]) then live[prof][id] = nil end
+        return
+    end
+    if not F.Table(live[prof]) then live[prof] = {} end
+    live[prof][id] = { qMin = qMin, qMax = qMax, r = reagents }
+    result.liveChanged = result.liveChanged + 1
+    result.liveLines[#result.liveLines + 1] = (entry.name or ("recipe " .. id)) .. ": " .. table.concat(lines, ", ")
+end
+
 -- Returns { seen = recipes listed, saved = kept, removed = dropped, pending = outputs not cached yet, prof = the
 -- profession the window was taken for }, or nil and a reason ("api", "character"). An Engineering window feeds
 -- the engineering list (any learned recipe whose output a vendor buys); every other window feeds the cooking
@@ -800,6 +825,7 @@ function F.CacheRecipes()
     F.lastWindow = F.Table(window) and { id = window.professionID, parent = window.parentProfessionID,
         name = window.professionName, engineering = profession == "engineering", prof = profession or "cooking" } or nil
     local result = { seen = 0, saved = 0, removed = 0, pending = 0, rejected = 0, prof = profession or "cooking", changes = {},
+        live = 0, liveChanged = 0, liveLines = {},
         lineCheck = F.Has(api, "GetTradeSkillLineForRecipe"), lines = {} }
     -- The skill-line check is only trusted when it agrees with the window on most of the learned recipes it lists: if it would leave out more
     -- than half of them, the window and the lines disagree about which profession this is, and nothing is left out (an Engineering tab with
@@ -870,9 +896,12 @@ function F.CacheRecipes()
                             end
                         end
                     end
-                elseif info.learned == false and store[id] then
-                    store[id] = nil
-                    result.removed = result.removed + 1
+                elseif info.learned == false then
+                    if store[id] then
+                        store[id] = nil
+                        result.removed = result.removed + 1
+                    end
+                    ReadCatalogLive(api, id, profession or "cooking", result)
                 end
             end
         end
@@ -1329,8 +1358,18 @@ local function BuildRowsOf(prof, keep)
     end
     for id, recipe in pairs(recipes) do Add(id, recipe, false) end
     if db.showUnlearned == true and F.CATALOG and F.CATALOG[prof] and not keep then   -- (a filtered build is of the learned recipes)
+        local live = type(db.catalogLive) == "table" and db.catalogLive[prof] or nil   -- (what the game gave for it last: Data.lua ReadCatalogLive)
         for id, recipe in pairs(F.CATALOG[prof]) do
-            if not recipes[id] then Add(id, recipe, true) end
+            if not recipes[id] then
+                local now = type(live) == "table" and live[id] or nil
+                if type(now) == "table" and type(now.r) == "table" then
+                    local merged = {}
+                    for key, value in pairs(recipe) do merged[key] = value end
+                    merged.qMin, merged.qMax, merged.r = now.qMin or recipe.qMin, now.qMax or recipe.qMax, now.r
+                    recipe = merged
+                end
+                Add(id, recipe, true)
+            end
         end
     end
     info.oldest = oldest

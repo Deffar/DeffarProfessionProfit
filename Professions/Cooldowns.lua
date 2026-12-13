@@ -15,14 +15,27 @@ F.Cooldowns = D
 
 -- Per profession tab: { name = the button's word, spells = { recipe IDs sharing the cooldown }, craft = the recipe a click makes } or item = itemID
 -- (a click uses it).
--- Mooncloth's spell is 18560; the Transmutes are the catalog's (Iron to Gold and Mithril to Truesilver have none that was seen).
+-- Mooncloth's spell is 18560; the Transmutes are all of the catalog's (every Transmute has a cooldown).
 D.LIST = {
-    alchemy = { { name = "Transmute", craft = 17187, result = 12360, spells = { 17187, 17559, 17560, 17561, 17562, 17563, 17564, 17565, 17566, 25146 } } },
+    alchemy = { { name = "Transmute", craft = 17187, result = 12360, spells = { 11479, 11480, 17187, 17559, 17560, 17561, 17562, 17563, 17564, 17565, 17566, 25146, 1317279 } } },
     tailoring = { { name = "Mooncloth", craft = 18560, result = 14342, spells = { 18560 } } },
     leatherworking = { { name = "Salt Shaker", item = 15846 } },
 }
 D.MIN_SECONDS = 10   -- shorter than this is the global cooldown
 D.WRAP = 4294967.296   -- the seconds of 2^32 milliseconds, where GetTime starts again
+
+-- Whether a recipe's own craft waits days before it can be made again (Mooncloth, the Transmutes). Another craft that uses its result buys it like any
+-- material and never counts it as made on the way: one every few days cannot supply a batch, and the cast time says nothing about the wait.
+function D.Gated(id, recipe)
+    for _, list in pairs(D.LIST) do
+        for _, entry in ipairs(list) do
+            for _, spell in ipairs(entry.spells or {}) do
+                if spell == id then return true end
+            end
+        end
+    end
+    return F.Transmutes ~= nil and F.Transmutes.Is(recipe)   -- (by name too: a Transmute the list does not know yet)
+end
 
 local function Now()
     return type(_G.GetTime) == "function" and _G.GetTime() or 0

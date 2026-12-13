@@ -11,6 +11,15 @@ F.WhatsNew = N
 -- Removed groups; inside a group the lines are grouped by their category in a fixed order (N.CATEGORY_ORDER: General, Auctionator, TSM, Options, Misc; a category not
 -- in it comes after, in the order it first appears; "General" when a line names none), a few words a line, plain words, only what a player sees (plans/release-process.md). A group with no lines is not shown.
 N.NOTES = {
+    { version = "0.52.2",
+        { name = "New" },
+        { name = "Changed",
+            { "Cooldown materials", "Mooncloth and transmutes are bought, not self-made", "General" },
+            { "Profit/hr", "none for Mooncloth and transmutes, they wait days", "General" },
+            { "Transmute button", "also for Iron, Mithril and Legionite", "General" },
+        },
+        { name = "Removed" },
+    },
     { version = "0.52.1",
         { name = "New" },
         { name = "Changed",

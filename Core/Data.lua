@@ -2,7 +2,7 @@
 -- caches, the Master Chef rank read, and the list of rows the window shows. No frames (UI.lua) and
 -- no event registration (Core.lua). The arithmetic is in Calc.lua.
 local addonName, F = ...
-F.VERSION = "0.52.1"
+F.VERSION = "0.52.2"
 F.CALLER = addonName   -- Auctionator wants the calling addon's name as its first argument
 F.eventIssues = {}
 
@@ -1115,7 +1115,8 @@ function F.CraftContext()
     if not char then return ctx end
     for _, key in ipairs(F.TABS) do
         for id, recipe in pairs(char[F.PROFESSIONS[key].store]) do
-            if type(recipe) == "table" and F.Integer(recipe.out, 1, 2147483647) and type(recipe.r) == "table" and #recipe.r > 0 then
+            if type(recipe) == "table" and F.Integer(recipe.out, 1, 2147483647) and type(recipe.r) == "table" and #recipe.r > 0
+                and not (F.Cooldowns and F.Cooldowns.Gated(id, recipe)) then   -- (a craft on a days-long cooldown is no route: its result is bought)
                 local qMin = tonumber(recipe.qMin) or 1
                 local qMax = tonumber(recipe.qMax) or qMin
                 local yield = (qMin + qMax) / 2
@@ -1312,11 +1313,13 @@ local function BuildRowsOf(prof, keep)
                 evRecipe = { out = recipe.out, qMin = recipe.qMin, qMax = recipe.qMax, r = flat }
                 seconds = seconds + extra
             end
-            env.seconds = function() return seconds end
+            -- A craft on a days-long cooldown has no per-hour figure: it cannot be repeated back to back.
+            local waits = F.Cooldowns ~= nil and F.Cooldowns.Gated(id, recipe)
+            env.seconds = function() if not waits then return seconds end end
             local ev = F.Calc.Evaluate(evRecipe, rank, env, opts)
             ev.secondsFrom = secondsFrom
             info.count = info.count + 1
-            if secondsFrom == "default" then info.assumedTime = (info.assumedTime or 0) + 1 end
+            if secondsFrom == "default" and not waits then info.assumedTime = (info.assumedTime or 0) + 1 end
             if ev.status == "noprice" then info.missing = info.missing + 1 end
             if ev.status == "loading" then info.loading = info.loading + 1 end
             for _, line in ipairs(ev.reagents) do

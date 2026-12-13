@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.52.2
+
+### Fixed
+- **Cooldown materials:** a recipe that uses Mooncloth or a Transmute result now lists that item as a material to buy (a Mooncloth Bag shows Mooncloth, not Felcloth), since one cannot be made for every craft.
+- **Profit/hr:** Mooncloth and the Transmutes show "-", as they wait days between crafts.
+- **Transmute button:** also shows for a character who only knows Iron to Gold, Mithril to Truesilver or Legionite.
+
 ## 0.52.1
 
 ### Fixed

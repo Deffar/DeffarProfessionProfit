@@ -22,6 +22,7 @@ D.LIST = {
     leatherworking = { { name = "Salt Shaker", item = 15846 } },
 }
 D.MIN_SECONDS = 10   -- shorter than this is the global cooldown
+D.WRAP = 4294967.296   -- the seconds of 2^32 milliseconds, where GetTime starts again
 
 local function Now()
     return type(_G.GetTime) == "function" and _G.GetTime() or 0
@@ -37,7 +38,12 @@ end
 -- Seconds left of a start and duration (and the duration); 0 when ready or not a craft's cooldown.
 local function Left(start, duration)
     if not (F.Number(start) and F.Number(duration)) or start <= 0 or duration <= D.MIN_SECONDS then return 0, 0 end
-    return math.max(0, start + duration - Now()), duration
+    local left = start + duration - Now()
+    -- GetTime counts milliseconds in 32 bits: a PC that has run for 49.7 days starts it again from 0 while a cooldown started before keeps the old reading, so
+    -- the time left comes out 4294967 s (49 d 17 h) too long ("Transmute: 49d 18h"). A cooldown cannot be longer than its own length: take the wrap off.
+    if left > duration + 60 then left = left - D.WRAP end
+    if left > duration + 60 then return 0, 0 end   -- (still impossible: the reading is not believed, as for a global cooldown)
+    return math.max(0, left), duration
 end
 
 -- The game can report 0 0 ("ready") for a craft whose cooldown is running, at least in the first moments after a login ("is ready!" was shown for a

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.52.1
+
+### Fixed
+- **Cooldown times:** Transmute, Mooncloth and Salt Shaker no longer show about 49 days too long on a PC that has been on for a long time.
+
 ## 0.52.0
 
 ### Additions

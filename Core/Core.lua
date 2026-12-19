@@ -115,6 +115,7 @@ local function Initialize()
         if saved.whatsNewSeen ~= nil and not (type(saved.whatsNewSeen) == "string" and #saved.whatsNewSeen <= 20) then saved.whatsNewSeen = nil end   -- the version whose notes were shown
         if type(saved.printCraftTime) ~= "boolean" then saved.printCraftTime = true end   -- the "Craft time: ..." chat line after a Create All batch (the settings window's Messages)
         if type(saved.vendorBuy) ~= "table" then saved.vendorBuy = {} end
+        for id in pairs(F.BLACK_MARKET) do saved.vendorBuy[id] = nil end   -- (a black market price is no vendor price: Data.lua)
         if type(saved.recipeSeen) ~= "table" then saved.recipeSeen = {} end   -- each recipe as last read from the game: a hotfix to one is reported (Data.lua F.RecipeChanges)
         if type(saved.catalogLive) ~= "table" then saved.catalogLive = {} end   -- [profession][recipeID] = { qMin, qMax, r }: an unlearned recipe's materials as the game gives them now, where they differ from Catalog.lua (Data.lua ReadCatalogLive)
         if type(saved.chars) ~= "table" then saved.chars = {} end
@@ -455,7 +456,7 @@ local function Status()
     F.Print("Cooking skill line used to open the window: " .. F.CookingLine()
         .. (F.Integer(F.db.cookingLine, 1, 2147483647) and " (reported by the game)" or " (the assumed default)")
         .. ". Cast times measured for " .. (char and (Count(char.cast) + Count(char.castRod)) or 0) .. " recipe(s), Cookie's Stirring Rod "
-            .. (F.RodWorn() and "worn" or "not worn") .. (char and char.rodRatio and string.format(" (ratio learned: %.2f)", char.rodRatio) or "")
+            .. (F.RodWorn() and "worn" or "not worn")
         .. (F.lastCast and (", last " .. string.format("%.2f", F.lastCast.seconds) .. " s") or "") .. ".")
     local skipped = {}
     for reason, n in pairs(F.Luck.skipped) do skipped[#skipped + 1] = reason .. " " .. n end

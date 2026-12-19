@@ -2,7 +2,7 @@
 -- caches, the Master Chef rank read, and the list of rows the window shows. No frames (UI.lua) and
 -- no event registration (Core.lua). The arithmetic is in Calc.lua.
 local addonName, F = ...
-F.VERSION = "0.52.2"
+F.VERSION = "0.52.3"
 F.CALLER = addonName   -- Auctionator wants the calling addon's name as its first argument
 F.eventIssues = {}
 
@@ -303,7 +303,7 @@ end
 
 -- This character's saved entry:
 -- { recipes = { [recipeID] = recipe } (cooking), engineering = { [recipeID] = recipe }, rank = { value, seen },
---   cast = { [recipeID] = seconds measured }, castRod = { [recipeID] = seconds measured with the rod worn }, rodRatio = learned }.
+--   cast = { [recipeID] = seconds measured }, castRod = { [recipeID] = seconds measured with the rod worn, by older builds } }.
 function F.Char()
     local db = F.db
     if not db then return nil end
@@ -317,7 +317,7 @@ function F.Char()
         if type(entry[store]) ~= "table" then entry[store] = {} end
     end
     if type(entry.cast) ~= "table" then entry.cast = {} end
-    if type(entry.castRod) ~= "table" then entry.castRod = {} end   -- the same, measured with Cookie's Stirring Rod worn
+    if type(entry.castRod) ~= "table" then entry.castRod = {} end   -- times an older build measured with Cookie's Stirring Rod worn
     if type(entry.luck) ~= "table" then entry.luck = {} end
     return entry, key
 end
@@ -555,6 +555,14 @@ function F.VendorEstimate(id)
     return row.A or row.H
 end
 
+-- The black market (Mister Graphed, Riverglades) sells these rare herbs, ores, leathers and crystals for 4.5 to 45 gold each (his "Sells" list on Wowhead
+-- Forever). He is no source for a craft's cost: they are priced at the auction house like any other material, no price seen at him is saved (and one saved
+-- before is dropped at load, Core.lua) and the vendor "+" never buys them.
+F.BLACK_MARKET = {}
+for _, id in ipairs({ 12363, 13468, 248819, 248820, 248822, 249274, 249391, 249399, 249424, 249425, 249426, 249427, 249428, 249429 }) do
+    F.BLACK_MARKET[id] = true
+end
+
 -- What it costs to get one of an item: the vendor buy price saved when a merchant was visited, whenever a vendor sells it without a stock limit
 -- (an auction listing at 1c for an item a vendor sells must not move the craft cost); otherwise the Auctionator price, and for a
 -- limited-stock vendor item the cheaper of the two (the vendor runs out). Returns cost, source ("ah" or "vendor"), ah, vendor, estimated.
@@ -606,7 +614,7 @@ function F.ScanMerchant()
         local id = GetMerchantItemID(index)
         local info = C_MerchantFrame.GetItemInfo(index)
         if F.Integer(id, 1, 2147483647) and F.Table(info) and F.Integer(info.price, 1, MAX_INT)
-            and info.hasExtendedCost ~= true and not IsGear(id) then
+            and info.hasExtendedCost ~= true and not IsGear(id) and not F.BLACK_MARKET[id] then
             local stack = F.Integer(info.stackCount, 1, 100000) and info.stackCount or 1
             local entry = { c = info.price / stack, t = stamp }
             if F.Integer(info.numAvailable, 0, MAX_INT) then entry.l = true end   -- limited stock
@@ -978,12 +986,10 @@ end
 F.DEFAULT_CAST = 3
 local MIN_CAST, MAX_CAST = 0.3, 60   -- a measured time outside this is a glitch (interrupted, lagged), not a cast
 
--- Cookie's Stirring Rod:
--- a cast measured with it worn is kept apart (char.castRod), so wearing or removing it never makes a saved time wrong. A recipe measured
--- only without (or only with) the rod is scaled by the ratio between the two: learned from a recipe measured both ways (char.rodRatio),
--- until then 1/1.25 = 0.8. HYPOTHESIS (FOR-0199): "25% faster" is read as casting 1.25 times as fast.
+-- Cookie's Stirring Rod: a Cooking cast with it worn takes three quarters of the time, 2.25 s instead of 3 (FOR-0199). Its tooltip says "Cooking speed by
+-- 25%", which would also read as 2.4 s: the cast time is what is used.
 F.ROD_ITEM = 5198
-F.ROD_RATIO = 0.8
+F.ROD_RATIO = 0.75
 local rodWorn   -- cached; PLAYER_EQUIPMENT_CHANGED clears it (F.RodChanged)
 
 function F.RodChanged() rodWorn = nil end
@@ -1000,28 +1006,11 @@ function F.RodWorn()
     return found
 end
 
-function F.RodRatio()
-    local char = F.Char()
-    local learned = char and char.rodRatio
-    if F.Number(learned) and learned >= 0.4 and learned <= 0.95 then return learned end
-    return F.ROD_RATIO
-end
-
 function F.RecordCast(id, seconds)
     local char = F.Char()
     if not (char and F.Integer(id, 1, 2147483647) and F.Number(seconds)) then return false end
     if seconds < MIN_CAST or seconds > MAX_CAST then return false end
-    -- the rod speeds up Cooking only (FOR-0199): another profession's time is one time, and only a cooking recipe teaches the ratio
-    local _, prof = F.FindRecipe(id)
-    local cooking = prof == "cooking"
-    local store = (cooking and F.RodWorn()) and char.castRod or char.cast
-    store[id] = seconds
-    -- a recipe timed both ways teaches the ratio (used for the recipes timed only one way)
-    local plain, fast = char.cast[id], char.castRod[id]
-    if cooking and F.Number(plain) and F.Number(fast) and plain > 0 then
-        local ratio = fast / plain
-        if ratio >= 0.4 and ratio <= 0.95 then char.rodRatio = ratio end
-    end
+    char.cast[id] = seconds
     return true
 end
 
@@ -1032,9 +1021,10 @@ function F.CraftSeconds(id)
     local char = F.Char()
     local rod = F.RodWorn()
     -- Cooking: every recipe is a 3 s cast, and Cookie's Stirring Rod makes it faster by a fixed ratio (no measuring, it only added noise to the per-hour
-    -- figures). The measured times are still kept (F.RecordCast), because they teach the rod's ratio.
+    -- figures). A recipe not learned yet is Cooking's when the catalog says so (F.FindRecipe knows the learned ones only).
     local _, prof = F.FindRecipe(id)
-    if prof == "cooking" then return F.DEFAULT_CAST * (rod and F.RodRatio() or 1), "fixed" end
+    if not prof and F.CATALOG and F.CATALOG.cooking and F.CATALOG.cooking[id] then prof = "cooking" end
+    if prof == "cooking" then return F.DEFAULT_CAST * (rod and F.ROD_RATIO or 1), "fixed" end
     local measured = char and char.cast[id]
     if Valid(measured) then return measured, "measured" end
     -- (a time saved with the rod worn before the rod was known to affect Cooking only: used as it is, never scaled)

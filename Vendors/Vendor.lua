@@ -51,6 +51,16 @@ function V.Offers()
     return offers
 end
 
+-- The offers the "+" may size a plan by and buy: the black market's items are left out (F.BLACK_MARKET; V.Offers keeps them, so a hand purchase
+-- of one is still recorded as bought).
+local function Supplies()
+    local offers = V.Offers()
+    if offers then
+        for id in pairs(F.BLACK_MARKET) do offers[id] = nil end
+    end
+    return offers
+end
+
 ---------------------------------------------------------------------------
 -- The plan
 ---------------------------------------------------------------------------
@@ -193,7 +203,7 @@ end
 -- { entries = { { id, name, out, crafts, recipe, vendorProfit, ahProfit, total } most total first, at most 8 }, material = the shared item id }, or nil
 -- when nothing competes or choosing would buy nothing. The entries are shaped for the Create All chooser (Craft.lua ToggleChooser).
 function V.Conflict()
-    local offers = V.Offers()
+    local offers = Supplies()
     local char = F.Char()
     if not (offers and char) then return nil end
     local IsSupply = SupplyTest(offers)
@@ -310,7 +320,7 @@ end
 
 -- /dpp vendorah: why each recipe that uses this vendor's materials is in or out of the Shift plan.
 function V.AHReport()
-    local offers = V.Offers()
+    local offers = Supplies()
     if not offers then return nil, "no vendor window or merchant API" end
     local notes = {}
     AHRecipes(offers, SupplyTest(offers), notes)
@@ -322,7 +332,7 @@ end
 -- and why ("api", "nochar").
 function V.Plan(ahMode, selectedOnly, prefer)
     if prefer then ahMode, selectedOnly = false, false end   -- (a recipe chosen from the chooser: the plan is for it, whatever the modifier keys)
-    local offers = V.Offers()
+    local offers = Supplies()
     if not offers then return nil, "api" end
     local char = F.Char()
     if not char then return nil, "nochar" end
@@ -1093,7 +1103,7 @@ end
 -- such a vendor whatever is held (the tooltip then says whether there is anything to buy), so selecting a
 -- recipe in the Cooking window needs no refresh of the button.
 function V.Relevant()
-    local offers = V.Offers()
+    local offers = Supplies()
     if not offers then return false end
     for id in pairs(F.Bought and F.Bought.Reagents() or {}) do
         if offers[id] then return true end

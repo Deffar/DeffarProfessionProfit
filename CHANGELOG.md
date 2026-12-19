@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.52.3
+
+### Fixed
+- **Black market:** the vendor in Riverglades (Mister Graphed) is no longer treated as a normal vendor, so Arcane Crystal, Fel Crystal and the other materials he sells cost their auction price in Transmute: Arcanite and the other recipes, and the vendor "+" no longer buys from him.
+- **Cookie's Stirring Rod:** the 25% cooking speed now also applies to cooking recipes you have not learned.
+- **Rod cast time:** one cooking cast is 2.25 s with the rod (3 s without), so the gold per hour is 33% higher with it equipped.
+
 ## 0.52.2
 
 ### Fixed

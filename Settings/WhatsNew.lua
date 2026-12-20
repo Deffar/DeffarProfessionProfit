@@ -11,6 +11,13 @@ F.WhatsNew = N
 -- Removed groups; inside a group the lines are grouped by their category in a fixed order (N.CATEGORY_ORDER: General, Auctionator, TSM, Options, Misc; a category not
 -- in it comes after, in the order it first appears; "General" when a line names none), a few words a line, plain words, only what a player sees (plans/release-process.md). A group with no lines is not shown.
 N.NOTES = {
+    { version = "0.52.4",
+        { name = "New" },
+        { name = "Changed",
+            { "Limited vendors", "a few in stock no longer set a material's cost", "General" },
+        },
+        { name = "Removed" },
+    },
     { version = "0.52.3",
         { name = "New" },
         { name = "Changed",

@@ -9,7 +9,7 @@
 --   version, sort / sortDesc, ownedFree,
 --   profitOnly, showAH (booleans), rankOverride (0-5 or absent = read from the game), left/top
 --   (window position, optional), cookingLine (the Cooking skill line the Cooking window reported, optional),
---   vendorBuy[itemID] = { c = copper per unit, t = time seen, l = limited stock? },
+--   vendorBuy[itemID] = { c = copper per unit, t = time seen },
 --   chars["Full Name"] = { recipes = { [recipeID] = { name, out, qMin, qMax, r = { { qty, ids } } } },
 --                          rank = { value, seen }, cast = { [recipeID] = seconds one cast took } }.
 --   odds (50-99, default 90: the chance of finishing ahead the [A] button's price limits aim for), margin (0-999,
@@ -116,6 +116,9 @@ local function Initialize()
         if type(saved.printCraftTime) ~= "boolean" then saved.printCraftTime = true end   -- the "Craft time: ..." chat line after a Create All batch (the settings window's Messages)
         if type(saved.vendorBuy) ~= "table" then saved.vendorBuy = {} end
         for id in pairs(F.BLACK_MARKET) do saved.vendorBuy[id] = nil end   -- (a black market price is no vendor price: Data.lua)
+        for id, seen in pairs(saved.vendorBuy) do   -- (a limited stock is no supply to plan on, so no such price is kept: Data.lua)
+            if type(seen) == "table" and seen.l == true then saved.vendorBuy[id] = nil end
+        end
         if type(saved.recipeSeen) ~= "table" then saved.recipeSeen = {} end   -- each recipe as last read from the game: a hotfix to one is reported (Data.lua F.RecipeChanges)
         if type(saved.catalogLive) ~= "table" then saved.catalogLive = {} end   -- [profession][recipeID] = { qMin, qMax, r }: an unlearned recipe's materials as the game gives them now, where they differ from Catalog.lua (Data.lua ReadCatalogLive)
         if type(saved.chars) ~= "table" then saved.chars = {} end

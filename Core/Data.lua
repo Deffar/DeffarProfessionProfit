@@ -2,7 +2,7 @@
 -- caches, the Master Chef rank read, and the list of rows the window shows. No frames (UI.lua) and
 -- no event registration (Core.lua). The arithmetic is in Calc.lua.
 local addonName, F = ...
-F.VERSION = "0.52.3"
+F.VERSION = "0.52.4"
 F.CALLER = addonName   -- Auctionator wants the calling addon's name as its first argument
 F.eventIssues = {}
 
@@ -564,25 +564,20 @@ for _, id in ipairs({ 12363, 13468, 248819, 248820, 248822, 249274, 249391, 2493
 end
 
 -- What it costs to get one of an item: the vendor buy price saved when a merchant was visited, whenever a vendor sells it without a stock limit
--- (an auction listing at 1c for an item a vendor sells must not move the craft cost); otherwise the Auctionator price, and for a
--- limited-stock vendor item the cheaper of the two (the vendor runs out). Returns cost, source ("ah" or "vendor"), ah, vendor, estimated.
+-- (an auction listing at 1c for an item a vendor sells must not move the craft cost); otherwise the Auctionator price. A limited stock is no supply to
+-- plan a craft on (it runs out), so a row with one is never saved (ScanMerchant). Returns cost, source ("ah" or "vendor"), ah, vendor, estimated.
 function F.UnitCost(id)
     local ah = F.AuctionPrice(id)
     local saved = F.db and F.db.vendorBuy and F.db.vendorBuy[id]
     local vendor = (type(saved) == "table" and F.Number(saved.c) and saved.c > 0) and saved.c or nil
-    if vendor and saved.l ~= true then return vendor, "vendor", ah, vendor end
+    if vendor then return vendor, "vendor", ah, vendor end
     -- a vendor sells it without a limit but no price is saved yet (a fresh character): the average of the vendors' listed prices until one is visited, never
     -- the AH price. The fifth value says the price is such an estimate.
     if not vendor then
         local estimate = F.VendorEstimate(id)
         if estimate then return estimate, "vendor", ah, estimate, true end
     end
-    if ah and vendor then
-        if ah <= vendor then return ah, "ah", ah, vendor end
-        return vendor, "vendor", ah, vendor
-    end
     if ah then return ah, "ah", ah, nil end
-    if vendor then return vendor, "vendor", nil, vendor end
     return nil, nil, nil, nil
 end
 
@@ -590,7 +585,7 @@ end
 -- Vendor buy prices, saved whenever a merchant window is open.
 -- C_MerchantFrame.GetItemInfo rows: name, price, stackCount, numAvailable (-1 = unlimited),
 -- hasExtendedCost (FOR-0176). `price` is for a whole stack of `stackCount` (as ProfPlanner reads it),
--- so the saved value is per unit. Token-priced rows are skipped. The price shown may include a
+-- so the saved value is per unit. Token-priced rows and rows with a limited stock are skipped. The price shown may include a
 -- reputation discount, so the time it was seen is saved with it.
 ---------------------------------------------------------------------------
 
@@ -614,11 +609,10 @@ function F.ScanMerchant()
         local id = GetMerchantItemID(index)
         local info = C_MerchantFrame.GetItemInfo(index)
         if F.Integer(id, 1, 2147483647) and F.Table(info) and F.Integer(info.price, 1, MAX_INT)
-            and info.hasExtendedCost ~= true and not IsGear(id) and not F.BLACK_MARKET[id] then
+            and info.hasExtendedCost ~= true and not IsGear(id) and not F.BLACK_MARKET[id]
+            and not F.Integer(info.numAvailable, 0, MAX_INT) then   -- (a limited stock: no supply to plan on)
             local stack = F.Integer(info.stackCount, 1, 100000) and info.stackCount or 1
-            local entry = { c = info.price / stack, t = stamp }
-            if F.Integer(info.numAvailable, 0, MAX_INT) then entry.l = true end   -- limited stock
-            db.vendorBuy[id] = entry
+            db.vendorBuy[id] = { c = info.price / stack, t = stamp }
             saved = saved + 1
         end
     end

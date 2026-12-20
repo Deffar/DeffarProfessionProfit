@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.52.4
+
+### Fixed
+- **Limited vendors:** a vendor that sells only a few of a material (a few Gromsblood, Felcloth, Strange Dust, Engineering parts) no longer sets that material's cost. A limited stock is no supply to plan a craft on, so such a material costs its auction price. A price saved from such a vendor earlier is dropped.
+
 ## 0.52.3
 
 ### Fixed
